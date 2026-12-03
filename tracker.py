@@ -894,6 +894,11 @@ def home():
         return True
 
     shown = [r for r in rows if keep(r)]
+    PRI = {"VAT": 0, "FPS": 0, "PAYEPAY": 0, "ACC": 1, "CTPAY": 1, "CT600": 1, "SA800": 1}
+    for r in shown:
+        r["pri"] = PRI.get(r["kind"], 2)
+    if a.get("sort", "pri") == "pri":      # VAT / PAYE first, then accounts / CT, then the rest – most overdue first in each
+        shown.sort(key=lambda r: (r["pri"], r["due"] or "9999", r["company"].lower()))
     groups = sorted({c.get("group", "") for c in d["companies"].values() if c.get("group")})
     return render_template_string(HOME, **_ctx(rows=shown[:800], total=len(shown), counts=counts, a=a, win=win, st=st,
                                                groups=groups, ncomp=len(d["companies"]), s=d["settings"], d=d))
@@ -973,24 +978,36 @@ def companies():
             continue
         if jur and c.get("jurisdiction") != jur:
             continue
+        if a.get("g") and c.get("group", "") != a.get("g"):
+            continue
         if shop and (c.get("shopify_status") or "") != shop:
             continue
         if a.get("w") and not has_work(c, a.get("w")):
             continue
+        if a.get("due"):
+            n = nxt.get(cid)
+            dd = (n or {}).get("days")
+            if dd is None or (a.get("due") == "overdue" and dd >= 0) or (a.get("due") != "overdue" and dd > int(a.get("due"))):
+                continue
         if q and q not in " ".join(str(c.get(k, "")) for k in ("name", "number", "group", "wa_group", "state", "country", "notes")).lower():
             continue
         out.append({**c, "next": nxt.get(cid), "by": byk.get(cid, {}), "vatw": has_work(c, "vat"), "payew": has_work(c, "paye")})
-    def _ck(c):
-        svc = (c.get("services") or "").upper()
-        top = 0 if (c["vatw"] or c["payew"]) else 1
+    for c in out:
+        c["tier"] = tier(c, c["by"])
+    def _ck(c):     # VAT/PAYE clients, then accounts due, then the rest – most overdue first in each
         n = c.get("next")
-        return (top, (n or {}).get("due") or "9999", c.get("name", "").lower())
+        return (tier(c, c.get("by", {})), (n or {}).get("due") or "9999", c.get("name", "").lower())
     out.sort(key=_ck if a.get("sort", "due") == "due" else (lambda c: (c.get("jurisdiction", ""), c.get("name", "").lower())))
     sc = {}
     for c in d["companies"].values():
         if c.get("active", True) and c.get("jurisdiction") != "SA":
             sc[c.get("shopify_status") or "Not checked"] = sc.get(c.get("shopify_status") or "Not checked", 0) + 1
-    return render_template_string(COMPANIES, **_ctx(rows=out, a=a, sc=sc, d=d))
+    gcount = {}
+    for c in d["companies"].values():
+        if c.get("active", True) and c.get("group"):
+            gcount[c["group"]] = gcount.get(c["group"], 0) + 1
+    groups = sorted(gcount.items(), key=lambda x: (-x[1], x[0].lower()))
+    return render_template_string(COMPANIES, **_ctx(rows=out, a=a, sc=sc, d=d, groups=groups))
 
 
 @bp.route("/tracker/c/<cid>", methods=["GET", "POST"])
@@ -1201,6 +1218,16 @@ def has_work(c: dict, w: str) -> bool:
     return {"vat": v, "paye": p, "vatpaye": v or p, "both": v and p, "none": not (v or p)}.get(w, True)
 
 
+def tier(c: dict, rows_by_kind: dict) -> int:
+    """0 = VAT / PAYE client, 1 = accounts (or SA800) overdue or due within 90 days, 2 = everyone else."""
+    if has_work(c, "vatpaye"):
+        return 0
+    acc = rows_by_kind.get("ACC")
+    if acc and acc.get("days") is not None and acc["days"] <= 90:
+        return 1
+    return 2
+
+
 def outbox_rows(d: dict, days: int = 30, only: str | None = None, skip_recent: bool = True) -> list[dict]:
     """Open deadlines due within `days` (or overdue) not reminded in the last 7 days – grouped per company, oldest first."""
     today = _today()
@@ -1243,7 +1270,13 @@ def outbox_rows(d: dict, days: int = 30, only: str | None = None, skip_recent: b
     for g in out:
         c = d["companies"][g["cid"]]
         g["vat"], g["paye"] = has_work(c, "vat"), has_work(c, "paye")
-    out.sort(key=lambda g: (0 if (g["vat"] or g["paye"]) else 1, g["first_due"]))
+    for g in out:
+        byk = {}
+        for r in g["items"]:
+            byk.setdefault({"SA800": "ACC", "SA": "ACC"}.get(r["kind"], r["kind"]), r)
+        g["tier"] = tier(d["companies"][g["cid"]], byk)
+        g["group"] = d["companies"][g["cid"]].get("group", "")
+    out.sort(key=lambda g: (g["tier"], g["first_due"], g["company"].lower()))     # VAT/PAYE, accounts, rest – most overdue first
     return out
 
 
@@ -1288,8 +1321,15 @@ def outbox():
     d = load()
     days = int(request.args.get("days", 30) or 30)
     w = request.args.get("w", "")
-    rows = [g for g in outbox_rows(d, days) if not w or has_work(d["companies"][g["cid"]], w)]
-    return render_template_string(OUTBOX, **_ctx(rows=rows, days=days, w=w))
+    grp = request.args.get("g", "")
+    allrows = outbox_rows(d, days)
+    rows = [g for g in allrows if (not w or has_work(d["companies"][g["cid"]], w)) and (not grp or g["group"] == grp)]
+    gcount = {}
+    for g in allrows:
+        if g["group"]:
+            gcount[g["group"]] = gcount.get(g["group"], 0) + 1
+    groups = sorted(gcount.items(), key=lambda x: (-x[1], x[0].lower()))
+    return render_template_string(OUTBOX, **_ctx(rows=rows, days=days, w=w, grp=grp, groups=groups))
 
 
 @bp.get("/tracker/api/outbox.json")
@@ -1389,10 +1429,11 @@ HOME = r"""{% extends "base" %}{% block body %}""" + STYLE + r"""<div class="car
 <div class="stat"><a href="/tracker?win=all&s=Waiting on client"><b>{{counts['waiting']}}</b>Waiting on client</a></div>
 <div class="stat"><a href="/tracker?win=nodate"><b>{{counts['no date']}}</b>No date yet</a></div>
 </div>
-<form class="filterbar" method="get">
+<form class="filterbar" method="get" onchange="this.submit()">
 <select name="win">{% for v,l in [('overdue','Overdue only'),('7','Overdue + next 7 days'),('30','Overdue + next 30 days'),('90','Overdue + next 90 days'),('all','All dates'),('nodate','No date yet')] %}<option value="{{v}}" {{'selected' if win==v}}>{{l}}</option>{% endfor %}</select>
 <select name="j"><option value="">All jurisdictions</option>{% for k,v in JURIS.items() %}<option value="{{k}}" {{'selected' if a.j==k}}>{{v}}</option>{% endfor %}</select>
 <select name="w"><option value="">All clients</option><option value="vatpaye" {{'selected' if a.w=='vatpaye'}}>VAT or PAYE clients</option><option value="vat" {{'selected' if a.w=='vat'}}>VAT clients</option><option value="paye" {{'selected' if a.w=='paye'}}>PAYE clients</option><option value="none" {{'selected' if a.w=='none'}}>No VAT / PAYE</option></select>
+<select name="sort"><option value="pri">VAT & PAYE first</option><option value="due" {{'selected' if a.sort=='due'}}>Date only</option></select>
 <select name="k"><option value="">All deadline types</option>{% for k,v in KINDS.items() %}<option value="{{k}}" {{'selected' if a.k==k}}>{{v}}</option>{% endfor %}</select>
 <select name="s"><option value="open" {{'selected' if st=='open'}}>Open (not done)</option><option value="all" {{'selected' if st=='all'}}>Any status</option>{% for x in STATUSES %}<option {{'selected' if st==x}}>{{x}}</option>{% endfor %}</select>
 <select name="g"><option value="">All clients / groups</option>{% for g in groups %}<option {{'selected' if a.g==g}}>{{g}}</option>{% endfor %}</select>
@@ -1403,7 +1444,7 @@ HOME = r"""{% extends "base" %}{% block body %}""" + STYLE + r"""<div class="car
 <form method="post" action="/tracker/shopify"><button class="btn small secondary" title="Check every active company against Shopify customers">↻ Run Shopify check</button></form></div>
 <p class="muted">{{total}} deadline{{'' if total==1 else 's'}}{% if total > rows|length %} – showing the first {{rows|length}}{% endif %}. Change a status or type a note: it saves at once.</p>
 <table><tr><th>Due</th><th>Company / client</th><th>What is due</th><th>Client / group</th><th>Status</th><th>Note</th></tr>
-{% for r in rows %}<tr data-key="{{r.key}}" class="{{'closed' if r.status in CLOSED}}">
+{% for r in rows %}{% if a.get('sort','pri')=='pri' and (loop.first or loop.previtem.pri != r.pri) %}<tr><td colspan="6" style="background:#f1f5f9;font-weight:700">{{ ['VAT & PAYE','Accounts & Corporation Tax','Confirmation statements & other'][r.pri] }}</td></tr>{% endif %}<tr data-key="{{r.key}}" class="{{'closed' if r.status in CLOSED}}">
 <td style="white-space:nowrap">{{duep(r)}}</td>
 <td><a href="/tracker/c/{{r.cid}}"><b>{{r.company}}</b></a><br>{{jp(r.jurisdiction)}}{% if r.wa %} <span class="muted tiny" title="WhatsApp group">💬 {{r.wa}}</span>{% endif %}</td>
 <td>{{r.label}}{% if r.note %}<br><span class="muted">{{r.note}}</span>{% endif %}</td><td>{{r.group}}</td>""" + STATUS_CELLS + r"""</tr>{% endfor %}</table>
@@ -1412,15 +1453,21 @@ HOME = r"""{% extends "base" %}{% block body %}""" + STYLE + r"""<div class="car
 
 COMPANIES = r"""{% extends "base" %}{% block body %}""" + STYLE + r"""<div class="card tk">""" + NAV.replace("page==", "'companies'==") + r"""
 <h1>Companies</h1>
+<div class="filterbar" style="flex-wrap:wrap;gap:6px;margin-bottom:8px"><span class="muted tiny">Client groups:</span>
+{% for g,n in groups[:14] %}<a class="pill {{'uk' if a.g==g else 'grey'}}" style="text-decoration:none" href="/tracker/companies?g={{g|urlencode}}">{{g}} · {{n}}</a>{% endfor %}
+{% if a.g %}<a class="pill late" style="text-decoration:none" href="/tracker/companies">✕ clear group</a>{% endif %}</div>
 <div class="statgrid">{% for k,v in sc.items() %}<div class="stat"><a href="/tracker/companies?shop={{'' if k=='Not checked' else k}}"><b>{{v}}</b>{{k}}</a></div>{% endfor %}</div>
 <p class="muted" style="margin-top:0">Shopify: whether the company – or the client / reseller who orders for it – is a customer on startitup.global.{% if d.shopify_last %} Last check {{fmt(d.shopify_last)}}.{% endif %}</p>
-<form class="filterbar" method="get">
+<form class="filterbar" method="get" onchange="this.submit()">
 <select name="j"><option value="">All jurisdictions</option>{% for k,v in JURIS.items() %}<option value="{{k}}" {{'selected' if a.j==k}}>{{v}}</option>{% endfor %}</select>
 <select name="shop"><option value="">Any Shopify status</option>{% for x in SHOPIFY_STATES if x %}<option {{'selected' if a.shop==x}}>{{x}}</option>{% endfor %}</select>
+<select name="g"><option value="">All clients / groups</option>{% for g,n in groups %}<option value="{{g}}" {{'selected' if a.g==g}}>{{g}} ({{n}})</option>{% endfor %}</select>
 <select name="w"><option value="">All work</option><option value="vatpaye" {{'selected' if a.w=='vatpaye'}}>VAT or PAYE clients</option>
 <option value="vat" {{'selected' if a.w=='vat'}}>VAT clients</option><option value="paye" {{'selected' if a.w=='paye'}}>PAYE clients</option>
 <option value="both" {{'selected' if a.w=='both'}}>VAT and PAYE</option><option value="none" {{'selected' if a.w=='none'}}>No VAT / PAYE</option></select>
-<select name="sort"><option value="due">VAT/PAYE first, then next due</option><option value="name" {{'selected' if a.sort=='name'}}>Name A–Z</option></select>
+<select name="due"><option value="">Any due date</option><option value="overdue" {{'selected' if a.due=='overdue'}}>Overdue now</option>
+<option value="30" {{'selected' if a.due=='30'}}>Overdue or due in 30 days</option><option value="90" {{'selected' if a.due=='90'}}>Overdue or due in 90 days</option></select>
+<select name="sort"><option value="due">VAT/PAYE → accounts due → rest (most overdue first)</option><option value="name" {{'selected' if a.sort=='name'}}>Name A–Z</option></select>
 <select name="act"><option value="1" {{'selected' if a.get('act','1')=='1'}}>Active</option><option value="0" {{'selected' if a.act=='0'}}>Not active</option><option value="all" {{'selected' if a.act=='all'}}>All</option></select>
 <input type="text" name="q" value="{{a.q or ''}}" placeholder="Search name, number, client, WhatsApp group…">
 <button class="btn small">Show</button>{% if a %}<a class="btn small secondary" href="/tracker/companies">Reset</a>{% endif %}
@@ -1429,7 +1476,7 @@ COMPANIES = r"""{% extends "base" %}{% block body %}""" + STYLE + r"""<div class
 <form method="post" action="/tracker/refresh"><button class="btn small secondary">↻ Refresh from Companies House</button></form></div>
 <p class="muted">{{rows|length}} companies</p>
 <table><tr><th>Company name</th><th>Company number</th><th>Client / group</th><th>Confirmation statement</th><th>Accounts</th><th>VAT return</th><th>PAYE submission (FPS)</th><th>Status</th><th>WhatsApp / e-mail</th></tr>
-{% for c in rows %}<tr><td><a href="/tracker/c/{{c.id}}"><b>{{c.name}}</b></a>{% if c.etype and c.etype!='Ltd' %}<br><span class="muted tiny">{{c.etype}}</span>{% endif %}{% if c.vatw %} <span class="pill uk">VAT</span>{% endif %}{% if c.payew %} <span class="pill sa">PAYE</span>{% endif %}</td>
+{% for c in rows %}{% if (a.get('sort','due')=='due') and (loop.first or loop.previtem.tier != c.tier) %}<tr><td colspan="9" style="background:#f1f5f9;font-weight:700">{{ ['VAT / PAYE clients','Accounts due (overdue or within 90 days)','Other companies'][c.tier] }}</td></tr>{% endif %}<tr><td><a href="/tracker/c/{{c.id}}"><b>{{c.name}}</b></a>{% if c.etype and c.etype!='Ltd' %}<br><span class="muted tiny">{{c.etype}}</span>{% endif %}{% if c.vatw %} <span class="pill uk">VAT</span>{% endif %}{% if c.payew %} <span class="pill sa">PAYE</span>{% endif %}</td>
 <td style="white-space:nowrap">{{c.number or c.state or c.country or '–'}}</td><td>{{c.group or '–'}}</td>
 {% for k in ('CS','ACC','VAT','FPS') %}<td style="white-space:nowrap">{% set r = c.by.get(k) %}{% if r %}{{duep(r)}}{% if k=='ACC' and r.kind!='ACC' %}<br><span class="muted tiny">{{r.label}}</span>{% endif %}{% else %}<span class="muted">–</span>{% endif %}</td>{% endfor %}
 <td>{% if c.jurisdiction=='UK' %}{{(c.ch or {}).status or '–'}}{% else %}{{'Active' if c.active!=False else 'Not active'}}{% endif %}</td>
@@ -1524,11 +1571,12 @@ Companies with no WhatsApp group get an e-mail from here. Nothing is sent withou
 <form class="filterbar"><label>Window</label><select name="days" onchange="this.form.submit()">{% for x in (7,14,30,60,90) %}<option {{'selected' if x==days}}>{{x}}</option>{% endfor %}</select>
 <label>Clients</label><select name="w" onchange="this.form.submit()"><option value="">All</option><option value="vatpaye" {{'selected' if w=='vatpaye'}}>VAT or PAYE</option>
 <option value="vat" {{'selected' if w=='vat'}}>VAT</option><option value="paye" {{'selected' if w=='paye'}}>PAYE</option><option value="both" {{'selected' if w=='both'}}>VAT and PAYE</option>
-<option value="none" {{'selected' if w=='none'}}>No VAT / PAYE</option></select></form>
-<p class="muted tiny" style="margin-top:0">VAT / PAYE clients are listed first, then everyone else, earliest due first.</p>
+<option value="none" {{'selected' if w=='none'}}>No VAT / PAYE</option></select>
+<label>Group</label><select name="g" onchange="this.form.submit()"><option value="">All groups</option>{% for g,n in groups %}<option value="{{g}}" {{'selected' if grp==g}}>{{g}} ({{n}})</option>{% endfor %}</select></form>
+<p class="muted tiny" style="margin-top:0">Order: VAT / PAYE clients, then accounts due, then the rest – most overdue first in each.</p>
 <p><b>{{rows|length}}</b> companies · {{rows|selectattr('via','equalto','whatsapp')|list|length}} WhatsApp · {{rows|selectattr('via','equalto','email')|list|length}} e-mail · {{rows|selectattr('via','equalto','none')|list|length}} no contact</p>
 <table><tr><th>First due</th><th>Company</th><th>Send to</th><th>Message</th><th></th></tr>
-{% for g in rows %}<tr><td style="white-space:nowrap">{{fmt(g.first_due)}}</td><td><a href="/tracker/c/{{g.cid}}">{{g.company}}</a><br><span class="muted tiny">{{g['items']|length}} item(s)</span>{% if g.vat %} <span class="pill uk">VAT</span>{% endif %}{% if g.paye %} <span class="pill sa">PAYE</span>{% endif %}</td>
+{% for g in rows %}{% if loop.first or loop.previtem.tier != g.tier %}<tr><td colspan="5" style="background:#f1f5f9;font-weight:700">{{ ['VAT / PAYE clients','Accounts due','Other companies'][g.tier] }}</td></tr>{% endif %}<tr><td style="white-space:nowrap">{{fmt(g.first_due)}}<br><span class="muted tiny">{{g.group}}</span></td><td><a href="/tracker/c/{{g.cid}}">{{g.company}}</a><br><span class="muted tiny">{{g['items']|length}} item(s)</span>{% if g.vat %} <span class="pill uk">VAT</span>{% endif %}{% if g.paye %} <span class="pill sa">PAYE</span>{% endif %}</td>
 <td>{% if g.wa_group %}💬 {{g.wa_group}}{% elif g.wa_phone %}💬 {{g.wa_phone}}{% elif g.email %}✉ {{g.email}}{% else %}<span class="pill late">No contact – add one</span>{% endif %}</td>
 <td style="min-width:360px"><textarea class="draft" id="ob{{loop.index}}" rows="6" style="width:100%;font-size:13px">{{g.message}}</textarea></td>
 <td style="min-width:190px">""" + SEND_BTNS.replace("{N}", "ob{{loop.index}}") + r"""</td></tr>{% endfor %}</table>
