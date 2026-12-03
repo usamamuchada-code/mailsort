@@ -982,9 +982,8 @@ def companies():
         out.append({**c, "next": nxt.get(cid), "by": byk.get(cid, {}), "vatw": has_work(c, "vat"), "payew": has_work(c, "paye")})
     def _ck(c):
         svc = (c.get("services") or "").upper()
-        top = 0 if (c["vatw"] or c["payew"]) else 1
         n = c.get("next")
-        return (top, (n or {}).get("due") or "9999", c.get("name", "").lower())
+        return ((n or {}).get("due") or "9999", c.get("name", "").lower())     # oldest / most overdue first
     out.sort(key=_ck if a.get("sort", "due") == "due" else (lambda c: (c.get("jurisdiction", ""), c.get("name", "").lower())))
     sc = {}
     for c in d["companies"].values():
@@ -1243,7 +1242,7 @@ def outbox_rows(d: dict, days: int = 30, only: str | None = None, skip_recent: b
     for g in out:
         c = d["companies"][g["cid"]]
         g["vat"], g["paye"] = has_work(c, "vat"), has_work(c, "paye")
-    out.sort(key=lambda g: (0 if (g["vat"] or g["paye"]) else 1, g["first_due"]))
+    out.sort(key=lambda g: (g["first_due"], g["company"].lower()))     # most overdue first
     return out
 
 
@@ -1420,7 +1419,7 @@ COMPANIES = r"""{% extends "base" %}{% block body %}""" + STYLE + r"""<div class
 <select name="w"><option value="">All work</option><option value="vatpaye" {{'selected' if a.w=='vatpaye'}}>VAT or PAYE clients</option>
 <option value="vat" {{'selected' if a.w=='vat'}}>VAT clients</option><option value="paye" {{'selected' if a.w=='paye'}}>PAYE clients</option>
 <option value="both" {{'selected' if a.w=='both'}}>VAT and PAYE</option><option value="none" {{'selected' if a.w=='none'}}>No VAT / PAYE</option></select>
-<select name="sort"><option value="due">VAT/PAYE first, then next due</option><option value="name" {{'selected' if a.sort=='name'}}>Name A–Z</option></select>
+<select name="sort"><option value="due">Most overdue first</option><option value="name" {{'selected' if a.sort=='name'}}>Name A–Z</option></select>
 <select name="act"><option value="1" {{'selected' if a.get('act','1')=='1'}}>Active</option><option value="0" {{'selected' if a.act=='0'}}>Not active</option><option value="all" {{'selected' if a.act=='all'}}>All</option></select>
 <input type="text" name="q" value="{{a.q or ''}}" placeholder="Search name, number, client, WhatsApp group…">
 <button class="btn small">Show</button>{% if a %}<a class="btn small secondary" href="/tracker/companies">Reset</a>{% endif %}
@@ -1525,7 +1524,7 @@ Companies with no WhatsApp group get an e-mail from here. Nothing is sent withou
 <label>Clients</label><select name="w" onchange="this.form.submit()"><option value="">All</option><option value="vatpaye" {{'selected' if w=='vatpaye'}}>VAT or PAYE</option>
 <option value="vat" {{'selected' if w=='vat'}}>VAT</option><option value="paye" {{'selected' if w=='paye'}}>PAYE</option><option value="both" {{'selected' if w=='both'}}>VAT and PAYE</option>
 <option value="none" {{'selected' if w=='none'}}>No VAT / PAYE</option></select></form>
-<p class="muted tiny" style="margin-top:0">VAT / PAYE clients are listed first, then everyone else, earliest due first.</p>
+<p class="muted tiny" style="margin-top:0">Most overdue first, then the next due. Use the Clients filter to see only VAT / PAYE clients.</p>
 <p><b>{{rows|length}}</b> companies · {{rows|selectattr('via','equalto','whatsapp')|list|length}} WhatsApp · {{rows|selectattr('via','equalto','email')|list|length}} e-mail · {{rows|selectattr('via','equalto','none')|list|length}} no contact</p>
 <table><tr><th>First due</th><th>Company</th><th>Send to</th><th>Message</th><th></th></tr>
 {% for g in rows %}<tr><td style="white-space:nowrap">{{fmt(g.first_due)}}</td><td><a href="/tracker/c/{{g.cid}}">{{g.company}}</a><br><span class="muted tiny">{{g['items']|length}} item(s)</span>{% if g.vat %} <span class="pill uk">VAT</span>{% endif %}{% if g.paye %} <span class="pill sa">PAYE</span>{% endif %}</td>
