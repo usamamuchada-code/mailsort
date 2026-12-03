@@ -894,6 +894,11 @@ def home():
         return True
 
     shown = [r for r in rows if keep(r)]
+    PRI = {"VAT": 0, "FPS": 0, "PAYEPAY": 0, "ACC": 1, "CTPAY": 1, "CT600": 1, "SA800": 1}
+    for r in shown:
+        r["pri"] = PRI.get(r["kind"], 2)
+    if a.get("sort", "pri") == "pri":      # VAT / PAYE first, then accounts / CT, then the rest – most overdue first in each
+        shown.sort(key=lambda r: (r["pri"], r["due"] or "9999", r["company"].lower()))
     groups = sorted({c.get("group", "") for c in d["companies"].values() if c.get("group")})
     return render_template_string(HOME, **_ctx(rows=shown[:800], total=len(shown), counts=counts, a=a, win=win, st=st,
                                                groups=groups, ncomp=len(d["companies"]), s=d["settings"], d=d))
@@ -1428,6 +1433,7 @@ HOME = r"""{% extends "base" %}{% block body %}""" + STYLE + r"""<div class="car
 <select name="win">{% for v,l in [('overdue','Overdue only'),('7','Overdue + next 7 days'),('30','Overdue + next 30 days'),('90','Overdue + next 90 days'),('all','All dates'),('nodate','No date yet')] %}<option value="{{v}}" {{'selected' if win==v}}>{{l}}</option>{% endfor %}</select>
 <select name="j"><option value="">All jurisdictions</option>{% for k,v in JURIS.items() %}<option value="{{k}}" {{'selected' if a.j==k}}>{{v}}</option>{% endfor %}</select>
 <select name="w"><option value="">All clients</option><option value="vatpaye" {{'selected' if a.w=='vatpaye'}}>VAT or PAYE clients</option><option value="vat" {{'selected' if a.w=='vat'}}>VAT clients</option><option value="paye" {{'selected' if a.w=='paye'}}>PAYE clients</option><option value="none" {{'selected' if a.w=='none'}}>No VAT / PAYE</option></select>
+<select name="sort"><option value="pri">VAT & PAYE first</option><option value="due" {{'selected' if a.sort=='due'}}>Date only</option></select>
 <select name="k"><option value="">All deadline types</option>{% for k,v in KINDS.items() %}<option value="{{k}}" {{'selected' if a.k==k}}>{{v}}</option>{% endfor %}</select>
 <select name="s"><option value="open" {{'selected' if st=='open'}}>Open (not done)</option><option value="all" {{'selected' if st=='all'}}>Any status</option>{% for x in STATUSES %}<option {{'selected' if st==x}}>{{x}}</option>{% endfor %}</select>
 <select name="g"><option value="">All clients / groups</option>{% for g in groups %}<option {{'selected' if a.g==g}}>{{g}}</option>{% endfor %}</select>
@@ -1438,7 +1444,7 @@ HOME = r"""{% extends "base" %}{% block body %}""" + STYLE + r"""<div class="car
 <form method="post" action="/tracker/shopify"><button class="btn small secondary" title="Check every active company against Shopify customers">↻ Run Shopify check</button></form></div>
 <p class="muted">{{total}} deadline{{'' if total==1 else 's'}}{% if total > rows|length %} – showing the first {{rows|length}}{% endif %}. Change a status or type a note: it saves at once.</p>
 <table><tr><th>Due</th><th>Company / client</th><th>What is due</th><th>Client / group</th><th>Status</th><th>Note</th></tr>
-{% for r in rows %}<tr data-key="{{r.key}}" class="{{'closed' if r.status in CLOSED}}">
+{% for r in rows %}{% if a.get('sort','pri')=='pri' and (loop.first or loop.previtem.pri != r.pri) %}<tr><td colspan="6" style="background:#f1f5f9;font-weight:700">{{ ['VAT & PAYE','Accounts & Corporation Tax','Confirmation statements & other'][r.pri] }}</td></tr>{% endif %}<tr data-key="{{r.key}}" class="{{'closed' if r.status in CLOSED}}">
 <td style="white-space:nowrap">{{duep(r)}}</td>
 <td><a href="/tracker/c/{{r.cid}}"><b>{{r.company}}</b></a><br>{{jp(r.jurisdiction)}}{% if r.wa %} <span class="muted tiny" title="WhatsApp group">💬 {{r.wa}}</span>{% endif %}</td>
 <td>{{r.label}}{% if r.note %}<br><span class="muted">{{r.note}}</span>{% endif %}</td><td>{{r.group}}</td>""" + STATUS_CELLS + r"""</tr>{% endfor %}</table>
