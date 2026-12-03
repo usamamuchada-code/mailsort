@@ -5,6 +5,10 @@ Tracker tab (v46a) – one place for every client company's deadlines: UK, US, o
   /tracker/companies          -> every company: Companies House status, next accounts / CS / VAT, Shopify, WhatsApp group
   /tracker/c/<cid>            -> one company: details (edit), its deadlines, reminder drafts, own extra tasks, history
   /tracker/new                -> add a company by hand
+  /tracker/outbox             -> reminders/requirements ready to send (WhatsApp + e-mail), oldest due first
+  /tracker/removed            -> deleted companies (restore within 30 days)
+  /tracker/api/outbox.json    -> the same list as JSON, for the WhatsApp run on the Mac (logged-in session)
+  /tracker/api/sent   POST    -> mark a reminder as sent (key, via) from the WhatsApp run
   /tracker/import             -> bring in the tracker workbook (.xlsx downloaded from the Claude Sheet) or a CSV
   /tracker/export.csv         -> every open deadline as CSV
   /tracker/refresh   POST     -> Companies House refresh of all UK companies (background)
@@ -18,6 +22,10 @@ How deadlines are worked out (nothing is typed twice):
   US LLC       State annual filing from the state's rule (fixed date, or the formation anniversary),
                Form 5472 + pro forma 1120 every 15 April.
   Individual   SA return + balancing payment 31 Jan, 2nd payment on account 31 Jul.
+  Partnership  SA800 partnership return + partners' SA100 31 Jan (no Companies House filings).
+  Sole trader  SA100 31 Jan, 2nd payment on account 31 Jul.
+  VAT          From the last quarter filed (if set) – next period end + 1 month + 7 days; otherwise from the stagger.
+  PAYE         Next FPS on the next pay day after the last FPS submitted; PAYE payment to HMRC on the 22nd.
   Any company  Extra tasks added by staff on the company page.
 A status (To do / In progress / Waiting on client / Done / Not our job) is stored per company + deadline + due date,
 so when the next period's date comes round the deadline starts again as "To do".
@@ -38,7 +46,7 @@ from pathlib import Path
 
 from flask import Blueprint, Response, abort, flash, jsonify, redirect, render_template_string, request
 
-VERSION = "v46a"
+VERSION = "v47"
 ROOT = Path(__file__).parent
 DATA = Path(os.environ.get("DATA_DIR") or ROOT / "data")
 OUT = DATA / "tracker"
@@ -53,6 +61,7 @@ _AUTO = {"started": False}
 
 STATUSES = ["To do", "In progress", "Waiting on client", "Done / filed", "Not our job"]
 CLOSED = ("Done / filed", "Not our job")
+ETYPES = ["Ltd", "LLP", "Partnership", "Sole trader", "LLC / Corp", "Other"]
 JURIS = {"UK": "UK company", "US": "US company", "OTHER": "Other country", "SA": "Individual (Self Assessment)"}
 VAT_STAGGERS = ["", "Monthly", "Mar/Jun/Sep/Dec", "Jan/Apr/Jul/Oct", "Feb/May/Aug/Nov"]
 SHOPIFY_STATES = ["", "Found – company", "Found – via client/reseller", "Not in Shopify", "Own company"]
@@ -66,6 +75,9 @@ KINDS = {
     "STATE": "State annual filing",
     "F5472": "Form 5472 + pro forma 1120",
     "SA": "SA return + balancing payment",
+    "SA800": "SA800 partnership return + partners' SA100",
+    "FPS": "Payroll FPS (RTI)",
+    "PAYEPAY": "PAYE payment to HMRC",
     "POA": "2nd payment on account",
     "TASK": "Task",
 }
@@ -119,6 +131,8 @@ def load() -> dict:
         d.setdefault("status", {})
         d.setdefault("settings", {})
         d.setdefault("log", [])
+        d.setdefault("removed", {})
+        d.setdefault("sent", {})
         for k, v in SETTINGS_DEFAULT.items():
             d["settings"].setdefault(k, v)
         return d
@@ -217,6 +231,30 @@ def next_vat_due(stagger: str, today: dt.date) -> tuple[dt.date, dt.date] | None
     return None
 
 
+def vat_from_last(stagger: str, last) -> tuple[dt.date, dt.date] | None:
+    """Next return after the last period filed: (period end, due date)."""
+    last = pdate(last)
+    if not last or stagger in ("", None):
+        return None
+    step = 1 if stagger == "Monthly" else 3
+    pe = add_months(last.replace(day=1), step)
+    pe = eom(pe.year, pe.month)
+    nxt = add_months(pe.replace(day=1), 1)
+    return pe, eom(nxt.year, nxt.month) + dt.timedelta(days=7)
+
+
+def next_fps(pay_day, last) -> dt.date | None:
+    try:
+        pdn = int(str(pay_day).strip())
+    except (TypeError, ValueError):
+        return None
+    last = pdate(last)
+    if not last or not 1 <= pdn <= 31:
+        return None
+    m0 = add_months(last.replace(day=1), 1 if last.day >= pdn else 0)
+    return m0.replace(day=min(pdn, calendar.monthrange(m0.year, m0.month)[1]))
+
+
 def next_on_or_after(month: int, day: int, today: dt.date) -> dt.date:
     d = dt.date(today.year, month, min(day, calendar.monthrange(today.year, month)[1]))
     return d if d >= today - dt.timedelta(days=60) else dt.date(today.year + 1, month, min(day, calendar.monthrange(today.year + 1, month)[1]))
@@ -269,20 +307,45 @@ def deadlines(c: dict, today: dt.date | None = None) -> list[dict]:
 
     if not c.get("active", True):
         return []
-    if j == "UK":
+    et = c.get("etype", "")
+    if j == "UK" and et in ("Partnership", "Sole trader"):
+        if et == "Partnership":
+            add("SA800", next_on_or_after(1, 31, today), "Online filing deadline")
+        else:
+            add("SA", next_on_or_after(1, 31, today))
+            add("POA", next_on_or_after(7, 31, today), "Only if payments on account apply")
+    elif j == "UK":
         ch = c.get("ch") or {}
         acc_due, made_up = pdate(ch.get("accounts_due") or c.get("accounts_due")), pdate(ch.get("made_up_to") or c.get("made_up_to"))
         cs_due = pdate(ch.get("cs_due") or c.get("cs_due"))
         if acc_due:
             add("ACC", acc_due, f"Period to {made_up:%d %b %Y}" if made_up else "")
+            if add_months(acc_due, 12) > today:
+                add("ACC", add_months(acc_due, 12), "Next year (estimated)" + (f" – period to {add_months(made_up, 12):%d %b %Y}" if made_up else ""))
         if cs_due:
             add("CS", cs_due)
+            if add_months(cs_due, 12) > today:
+                add("CS", add_months(cs_due, 12), "Next year (estimated)")
         if made_up and (not svc or "ACC" in svc or "CT" in svc):
             add("CTPAY", add_months(made_up, 9) + dt.timedelta(days=1), f"Period to {made_up:%d %b %Y}")
             add("CT600", add_months(made_up, 12), f"Period to {made_up:%d %b %Y}")
-        v = next_vat_due(c.get("vat", ""), today)
+    if j == "UK":
+        v = vat_from_last(c.get("vat", ""), c.get("vat_last")) or next_vat_due(c.get("vat", ""), today)
         if v:
-            add("VAT", v[1], f"Period to {v[0]:%d %b %Y}")
+            add("VAT", v[1], f"Period to {v[0]:%d %b %Y}" + ("" if c.get("vat_last") else " (estimated – set last quarter filed)"))
+            v2 = vat_from_last(c.get("vat", ""), v[0])
+            if v2:
+                add("VAT", v2[1], f"Period to {v2[0]:%d %b %Y} (next)")
+        if "PAYE" in svc or c.get("pay_day"):
+            f = next_fps(c.get("pay_day"), c.get("fps_last"))
+            if f:
+                add("FPS", f, f"Pay day {c.get('pay_day')}")
+                f2 = next_fps(c.get("pay_day"), f)
+                if f2:
+                    add("FPS", f2, f"Pay day {c.get('pay_day')} (next)")
+            else:
+                out.append({"kind": "FPS", "label": KINDS["FPS"], "due": "", "note": "Set pay day + last FPS submitted"})
+            add("PAYEPAY", today.replace(day=22) if today.day <= 22 else add_months(today.replace(day=1), 1).replace(day=22))
     elif j == "US":
         s = us_state_due(c.get("state", ""), pdate(c.get("formed")), today)
         if s:
@@ -343,8 +406,8 @@ def reminder_text(r: dict, s: dict) -> str:
     due = pdate(r["due"])
     when = f"{due:%d %b %Y}" if due else "soon"
     late = r.get("days") is not None and r["days"] < 0
-    head = f"Hi, this is a reminder from {s.get('sign_off') or 'Team Startitup'}. {r['company']}: {r['label']} "
-    head += f"fell due on {when}." if late else f"is due on {when}."
+    head = f"Hi, {s.get('sign_off') or 'Team Startitup'} here. We're preparing the {r['label'].lower()} for {r['company']}"
+    head += "." if late else f", which is coming up on {when}."
     k = r["kind"]
     if k == "CS":
         body = (" Please confirm whether there are any changes to directors, shareholders, registered office or business "
@@ -355,6 +418,13 @@ def reminder_text(r: dict, s: dict) -> str:
         body = " Please send your sales and purchase invoices and bank statements for the quarter so we can prepare the VAT return."
     elif k in ("STATE", "F5472"):
         body = " Please confirm the company details are unchanged and send the year's bank statements so we can complete the filing."
+    elif k == "SA800":
+        body = (" Please send the partnership's bank statements, sales and expense records for the tax year, plus each "
+                "partner's other income, so we can complete the partnership return and partners' returns.")
+    elif k == "FPS":
+        body = " Please confirm this month's hours/pay for each employee and any starters or leavers so we can run payroll."
+    elif k == "PAYEPAY":
+        body = " Your PAYE payment to HMRC is coming up on the 22nd – we'll send the amount and reference with your payslips."
     elif k in ("SA", "POA"):
         body = " Please send your income details for the year so we can complete your Self Assessment on time."
     else:
@@ -659,6 +729,32 @@ def import_workbook(raw: bytes) -> dict:
                 if st and not st.lower().startswith("active"):
                     c["active"] = False
                 count(new)
+        if "master tracker" in names:      # the Claude Sheet "Startitup – Master Compliance Tracker"
+            rep["sheets"].append("Master Tracker")
+            for r in _cells(names["master tracker"]):
+                name = _s(r.get("Company"))
+                if not name:
+                    continue
+                num = _s(r.get("Co. number")).lstrip("'")
+                num = num if re.fullmatch(r"[A-Z]{0,2}\d{6,8}", num.upper()) else ""
+                st = _s(r.get("Companies House status"))
+                et = _s(r.get("Business type")) or ("Partnership" if "partnership" in (name + st).lower() else ("LLP" if "LLP" in name.upper() else "Ltd"))
+                vat = _s(r.get("VAT stagger"))
+                cid, new = _upsert(d, name, num, "UK", group=_s(r.get("Client / group")), services=_s(r.get("Services")),
+                                   vat=vat if vat in VAT_STAGGERS else "", etype=et,
+                                   vat_last=str(pdate(r.get("Last VAT quarter filed (period end)")) or ""),
+                                   pay_day=_s(r.get("Payroll pay day (1–31)")), fps_last=str(pdate(r.get("Last FPS submitted (pay date)")) or ""),
+                                   email=_s(r.get("E-mail")), wa_group=_s(r.get("WhatsApp group")), wa_phone=_s(r.get("WhatsApp number")),
+                                   contact=_s(r.get("Contact")), notes=_s(r.get("Action / notes")))
+                c = d["companies"][cid]
+                c.setdefault("ch", {})
+                c["ch"].update({k: v for k, v in {"status": st, "accounts_due": str(pdate(r.get("Accounts due (CH)")) or ""),
+                                                  "cs_due": str(pdate(r.get("Conf. statement due (CH)")) or "")}.items() if v})
+                if et in ("Partnership", "Sole trader"):
+                    c["ch"] = {"status": st}
+                if st and (st.lower().startswith("dissolved") or st.lower().startswith("liquidation")):
+                    c["active"] = False
+                count(new)
         if "us companies" in names:
             rep["sheets"].append("US Companies")
             for r in _cells(names["us companies"]):
@@ -753,7 +849,7 @@ def import_csv(raw: bytes) -> dict:
 # ----------------------------------------------------------------------------- routes
 
 def _ctx(**kw):
-    kw.update(VERSION=VERSION, STATUSES=STATUSES, CLOSED=CLOSED, JURIS=JURIS, VAT_STAGGERS=VAT_STAGGERS, KINDS=KINDS,
+    kw.update(VERSION=VERSION, STATUSES=STATUSES, CLOSED=CLOSED, JURIS=JURIS, VAT_STAGGERS=VAT_STAGGERS, KINDS=KINDS, ETYPES=ETYPES,
               SHOPIFY_STATES=SHOPIFY_STATES, US_STATES=sorted(US_RULES), bg=_BG, fmt=_fmt)
     return kw
 
@@ -801,6 +897,35 @@ def home():
                                                groups=groups, ncomp=len(d["companies"]), s=d["settings"], d=d))
 
 
+def _roll_forward(d: dict, cid: str, k: str):
+    """A deadline marked Done moves the company on to its next period, so the next deadline appears at once."""
+    c = d["companies"].get(cid)
+    if not c:
+        return
+    _, kind, _, due = k.split("|")
+    due = pdate(due)
+    if not due:
+        return
+    if kind == "VAT" and c.get("vat"):
+        x = due - dt.timedelta(days=7)                      # due = end of the month after the period + 7 days
+        prev = add_months(x.replace(day=1), -1)
+        pe = eom(prev.year, prev.month)
+        if not pdate(c.get("vat_last")) or pdate(c.get("vat_last")) < pe:
+            c["vat_last"] = pe.isoformat()
+    elif kind == "FPS":
+        if not pdate(c.get("fps_last")) or pdate(c.get("fps_last")) < due:
+            c["fps_last"] = due.isoformat()
+    elif kind in ("ACC", "CS"):
+        ch = c.setdefault("ch", {})
+        f = "accounts_due" if kind == "ACC" else "cs_due"
+        if pdate(ch.get(f)) == due:
+            ch[f] = add_months(due, 12).isoformat()
+            if kind == "ACC" and pdate(ch.get("made_up_to")):
+                ch["made_up_to"] = add_months(pdate(ch["made_up_to"]), 12).isoformat()
+            ch["rolled"] = _now()      # the next Companies House refresh replaces these with the real dates
+    _log(d, f"{kind} {due} marked done – next period set up", cid)
+
+
 @bp.post("/tracker/status")
 def set_status():
     k = request.form.get("key", "")
@@ -815,6 +940,8 @@ def set_status():
             abort(400)
         d["status"][k] = new
         cid = k.split("|")[0]
+        if new["status"] == "Done / filed" and cur.get("status") != "Done / filed":
+            _roll_forward(d, cid, k)
         if cur.get("status") != new["status"]:
             _log(d, f"{k.split('|')[1]} {k.split('|')[3]}: {cur.get('status', 'To do')} → {new['status']}", cid)
         save(d)
@@ -847,7 +974,12 @@ def companies():
         if q and q not in " ".join(str(c.get(k, "")) for k in ("name", "number", "group", "wa_group", "state", "country", "notes")).lower():
             continue
         out.append({**c, "next": nxt.get(cid)})
-    out.sort(key=lambda c: (c.get("jurisdiction", ""), c.get("name", "").lower()))
+    def _ck(c):
+        svc = (c.get("services") or "").upper()
+        top = 0 if (c.get("vat") or c.get("pay_day") or "PAYE" in svc or "VAT" in svc) else 1
+        n = c.get("next")
+        return (top, (n or {}).get("due") or "9999", c.get("name", "").lower())
+    out.sort(key=_ck if a.get("sort", "due") == "due" else (lambda c: (c.get("jurisdiction", ""), c.get("name", "").lower())))
     sc = {}
     for c in d["companies"].values():
         if c.get("active", True) and c.get("jurisdiction") != "SA":
@@ -864,7 +996,8 @@ def company(cid):
             f = request.form
             act = f.get("action", "save")
             if act == "save":
-                for k in ("name", "number", "group", "state", "country", "services", "vat", "wa_group", "email", "notes", "formed"):
+                for k in ("name", "number", "group", "state", "country", "services", "vat", "wa_group", "email", "notes", "formed",
+                          "etype", "vat_last", "pay_day", "fps_last", "wa_phone", "contact"):
                     if k in f:
                         c[k] = f.get(k, "").strip()
                 c["jurisdiction"] = f.get("jurisdiction") if f.get("jurisdiction") in JURIS else c.get("jurisdiction", "UK")
@@ -882,6 +1015,16 @@ def company(cid):
                     c.setdefault("tasks", []).append({"id": uuid.uuid4().hex[:8], "label": f["label"].strip(), "due": f.get("due", ""),
                                                       "note": f.get("note", "").strip()})
                     _log(d, f"Task added: {f['label'].strip()}", cid)
+            elif act == "delete":
+                if f.get("confirm", "").strip().lower() != c.get("name", "").strip().lower():
+                    flash("Type the company name exactly to delete it.")
+                    return redirect(f"/tracker/c/{cid}")
+                c["removed_at"] = _now()
+                d["removed"][cid] = d["companies"].pop(cid)
+                _log(d, f"Company deleted: {c.get('name')}", cid)
+                save(d)
+                flash(f"{c.get('name')} deleted – it can be restored from Removed for 30 days.")
+                return redirect("/tracker/companies")
             elif act == "deltask":
                 c["tasks"] = [t for t in c.get("tasks", []) if t.get("id") != f.get("tid")]
             elif act == "ch":
@@ -939,7 +1082,11 @@ def new_company():
         with _LOCK:
             d = load()
             cid, new = _upsert(d, name, request.form.get("number", "").strip().upper(), request.form.get("jurisdiction", "UK"),
-                               group=request.form.get("group", "").strip())
+                               group=request.form.get("group", "").strip(), etype=request.form.get("etype", ""),
+                               email=request.form.get("email", "").strip(), services=request.form.get("services", "").strip().upper(),
+                               **({"wa_phone": re.sub(r"[^0-9]", "", request.form.get("wa_group", ""))}
+                                  if re.fullmatch(r"[+0-9 ]{8,}", request.form.get("wa_group", "").strip())
+                                  else {"wa_group": request.form.get("wa_group", "").strip()}))
             _log(d, "Company added" if new else "Company already on the tracker", cid)
             if new and d["companies"][cid]["jurisdiction"] == "UK" and d["companies"][cid].get("number") and os.environ.get("CH_API_KEY"):
                 try:
@@ -1018,6 +1165,132 @@ def export():
                     headers={"Content-Disposition": f"attachment; filename=tracker_{_today():%Y%m%d}.csv"})
 
 
+@bp.route("/tracker/removed", methods=["GET", "POST"])
+def removed():
+    with _LOCK:
+        d = load()
+        cut = (dt.datetime.now() - dt.timedelta(days=30)).isoformat()
+        for cid in [k for k, v in d["removed"].items() if (v.get("removed_at") or "") < cut]:
+            d["removed"].pop(cid)
+        if request.method == "POST":
+            cid = request.form.get("cid", "")
+            if cid in d["removed"]:
+                c = d["removed"].pop(cid)
+                c.pop("removed_at", None)
+                d["companies"][cid] = c
+                _log(d, f"Company restored: {c.get('name')}", cid)
+                flash(f"{c.get('name')} restored.")
+        save(d)
+    rows = sorted(d["removed"].values(), key=lambda c: c.get("removed_at", ""), reverse=True)
+    return render_template_string(REMOVED, **_ctx(rows=rows))
+
+
+def outbox_rows(d: dict, days: int = 30) -> list[dict]:
+    """Open deadlines due within `days` (or overdue) not reminded in the last 7 days – grouped per company, oldest first."""
+    today = _today()
+    s = d["settings"]
+    per = {}
+    for r in all_rows(d, today):
+        if r["status"] in CLOSED or r["days"] is None or r["days"] > days or r["kind"] in ("CTPAY", "PAYEPAY"):
+            continue
+        last = d["sent"].get(r["key"], {}).get("at", "")
+        if last and last >= (dt.datetime.now() - dt.timedelta(days=7)).isoformat():
+            continue
+        c = d["companies"][r["cid"]]
+        if "yasaar" in (c.get("name", "") + c.get("group", "")).lower():
+            continue
+        if "strike" in ((c.get("ch") or {}).get("status") or "").lower():     # strike-off cases: Usama decides first
+            continue
+        r["text"] = reminder_text(r, s)
+        per.setdefault(r["cid"], {"cid": r["cid"], "company": c.get("name"), "wa_group": c.get("wa_group", ""),
+                                  "wa_phone": c.get("wa_phone", ""), "email": c.get("email", ""), "items": []})["items"].append(r)
+    out = []
+    for g in per.values():
+        g["items"].sort(key=lambda r: r["due"])
+        g["first_due"] = g["items"][0]["due"]
+        if len(g["items"]) == 1:
+            g["message"] = g["items"][0]["text"]
+        else:
+            lines = [f"Hi, {s.get('sign_off') or 'Team Startitup'} here. For {g['company']} we're preparing:"]
+            for i, r in enumerate(g["items"], 1):
+                due = pdate(r["due"])
+                lines.append(f"{i}. {r['label']}" + (f" – coming up on {due:%d %b %Y}" if r["days"] >= 0 else ""))
+            if any(r["kind"] == "CS" for r in g["items"]):
+                lines.append(f"For the confirmation statement please place the order here: {s.get('cs_link')}")
+            lines.append("Please send the records/confirmations listed so we can file everything on time. Thank you.")
+            g["message"] = "\n".join(lines)
+        g["keys"] = [r["key"] for r in g["items"]]
+        g["via"] = "whatsapp" if (g["wa_group"] or g["wa_phone"]) else ("email" if g["email"] else "none")
+        out.append(g)
+    out.sort(key=lambda g: g["first_due"])
+    return out
+
+
+def mark_sent(d: dict, keys: list[str], via: str, to: str = ""):
+    for k in keys:
+        d["sent"][k] = {"at": _now(), "via": via, "to": to}
+        st = d["status"].get(k, {"status": "To do", "note": ""})
+        st["note"] = (st.get("note", "") + f" · reminder sent {_today():%d %b} via {via}").strip(" ·")
+        if st.get("status", "To do") == "To do":
+            st["status"] = "Waiting on client"
+        st["at"] = _now()
+        d["status"][k] = st
+        _log(d, f"Reminder sent via {via}{(' to ' + to) if to else ''}: {k.split('|')[1]}", k.split("|")[0])
+
+
+@bp.route("/tracker/outbox", methods=["GET", "POST"])
+def outbox():
+    if request.method == "POST":
+        keys = [k for k in request.form.get("keys", "").split(",") if k.count("|") == 3]
+        via = request.form.get("via", "whatsapp")
+        with _LOCK:
+            d = load()
+            if via == "email":
+                cid = keys[0].split("|")[0] if keys else ""
+                c = d["companies"].get(cid, {})
+                to = (request.form.get("to") or c.get("email") or "").strip()
+                if not to or "@" not in to or not _SEND["fn"]:
+                    flash("No e-mail address on this company (or e-mail is not set up).")
+                    return redirect("/tracker/outbox")
+                try:
+                    _SEND["fn"](_CFG["fn"]() if _CFG["fn"] else {}, to, f"{c.get('name')} – documents needed", request.form.get("body", ""), [])
+                except Exception as e:
+                    flash(f"E-mail not sent: {e}")
+                    return redirect("/tracker/outbox")
+                mark_sent(d, keys, "email", to)
+                flash(f"E-mailed {to}.")
+            else:
+                mark_sent(d, keys, via)
+                flash("Marked as sent.")
+            save(d)
+        return redirect("/tracker/outbox")
+    d = load()
+    days = int(request.args.get("days", 30) or 30)
+    return render_template_string(OUTBOX, **_ctx(rows=outbox_rows(d, days), days=days))
+
+
+@bp.get("/tracker/api/outbox.json")
+def api_outbox():
+    d = load()
+    return jsonify([{k: g[k] for k in ("cid", "company", "wa_group", "wa_phone", "email", "message", "keys", "via", "first_due")}
+                    for g in outbox_rows(d, int(request.args.get("days", 30) or 30))])
+
+
+@bp.post("/tracker/api/sent")
+def api_sent():
+    j = request.get_json(silent=True) or request.form
+    keys = [k for k in (j.get("keys") or []) if isinstance(k, str) and k.count("|") == 3] if hasattr(j, "get") else []
+    if isinstance(j.get("keys"), str):
+        keys = [k for k in j.get("keys").split(",") if k.count("|") == 3]
+    if not keys:
+        abort(400)
+    with _LOCK:
+        d = load()
+        mark_sent(d, keys, j.get("via") or "whatsapp", j.get("to") or "")
+        save(d)
+    return jsonify(ok=True, n=len(keys))
+
+
 def register(app, cfg_fn=None, send_fn=None):
     _CFG["fn"], _SEND["fn"] = cfg_fn, send_fn
     OUT.mkdir(parents=True, exist_ok=True)
@@ -1055,7 +1328,8 @@ td.note input:hover,td.note input:focus{border-color:#cbd5e1;background:#fff}
 </style>"""
 
 NAV = r"""<div class="tabs"><a href="/tracker" class="{{'on' if page=='due'}}">Deadlines</a><a href="/tracker/companies" class="{{'on' if page=='companies'}}">Companies</a>
-<a href="/tracker/new" class="{{'on' if page=='new'}}">+ Add company</a><a href="/tracker/import" class="{{'on' if page=='import'}}">Import</a>
+<a href="/tracker/outbox" class="{{'on' if page=='outbox'}}">Send reminders</a>
+<a href="/tracker/new" class="{{'on' if page=='new'}}">+ Add company</a><a href="/tracker/removed" class="{{'on' if page=='removed'}}">Removed</a><a href="/tracker/import" class="{{'on' if page=='import'}}">Import</a>
 <a href="/tracker/settings" class="{{'on' if page=='settings'}}">Settings</a><a href="/tracker/export.csv">Export CSV</a></div>
 {% if bg.ch.running or bg.shopify.running or bg.ch.msg or bg.shopify.msg %}<div class="bg" id="bgmsg">{% if bg.ch.msg %}{{bg.ch.msg}}{% endif %}{% if bg.ch.msg and bg.shopify.msg %} · {% endif %}{% if bg.shopify.msg %}{{bg.shopify.msg}}{% endif %}</div>{% endif %}
 {% macro jp(j) %}<span class="pill {{ {'UK':'uk','US':'us','OTHER':'other','SA':'sa'}.get(j,'') }}">{{ {'OTHER':'Other','SA':'Individual'}.get(j, j) }}</span>{% endmacro %}
@@ -1146,6 +1420,7 @@ COMPANY = r"""{% extends "base" %}{% block body %}""" + STYLE + r"""<div class="
 <td>{{r.label}}{% if r.note %}<br><span class="muted">{{r.note}}</span>{% endif %}{% if r.kind=='TASK' %}<form method="post" style="display:inline"><input type="hidden" name="action" value="deltask"><input type="hidden" name="tid" value="{{r.tid}}"> <button class="btn small secondary" onclick="return confirm('Remove this task?')">✕</button></form>{% endif %}</td>""" + STATUS_CELLS + r"""
 <td style="min-width:260px">{% if r.status not in CLOSED %}<div class="rem" id="rem{{loop.index}}">{{r.reminder}}</div>
 <div class="btnrow" style="margin-top:6px"><button class="btn small secondary" type="button" onclick="tkCopy('rem{{loop.index}}')">Copy for WhatsApp</button>
+{% if c.wa_phone %}<a class="btn small secondary" target="_blank" href="https://wa.me/{{c.wa_phone|replace('+','')|replace(' ','')}}?text={{r.reminder|urlencode}}">Open WhatsApp chat</a>{% endif %}
 <form method="post" action="/tracker/c/{{c.id}}/remind" onsubmit="return confirm('E-mail this reminder to ' + (this.to.value || 'the company') + '?')"><input type="hidden" name="key" value="{{r.key}}">
 <input type="hidden" name="to" value="{{c.email or ''}}"><button class="btn small" {{'disabled' if not c.email}} title="{{'' if c.email else 'Add an e-mail address below first'}}">E-mail reminder</button></form></div>{% endif %}</td></tr>{% endfor %}</table>
 {% if not rows %}<p class="muted">No deadlines yet{% if c.jurisdiction=='UK' %} – refresh from Companies House or add the dates below{% endif %}.</p>{% endif %}
@@ -1159,9 +1434,15 @@ COMPANY = r"""{% extends "base" %}{% block body %}""" + STYLE + r"""<div class="
 <div><label>Company number</label><input type="text" name="number" value="{{c.number or ''}}"></div>
 <div><label>Client / group / reseller</label><input type="text" name="group" value="{{c.group or ''}}"></div>
 <div><label>Client e-mail (for reminders)</label><input type="text" name="email" value="{{c.email or ''}}"></div>
-<div><label>WhatsApp group</label><input type="text" name="wa_group" value="{{c.wa_group or ''}}"></div>
+<div><label>Business type</label><select name="etype"><option value="">–</option>{% for x in ETYPES %}<option {{'selected' if c.etype==x}}>{{x}}</option>{% endfor %}</select></div>
+<div><label>Contact name</label><input type="text" name="contact" value="{{c.contact or ''}}"></div>
+<div><label>WhatsApp group (exact name)</label><input type="text" name="wa_group" value="{{c.wa_group or ''}}"></div>
+<div><label>WhatsApp number (if no group, e.g. 447…)</label><input type="text" name="wa_phone" value="{{c.wa_phone or ''}}"></div>
 <div><label>Work we do (ACC, CT, VAT, CS, PAYE, SA…)</label><input type="text" name="services" value="{{c.services or ''}}"></div>
 {% if c.jurisdiction=='UK' %}<div><label>VAT quarters</label><select name="vat">{% for v in VAT_STAGGERS %}<option value="{{v}}" {{'selected' if (c.vat or '')==v}}>{{v or 'Not VAT registered'}}</option>{% endfor %}</select></div>
+<div><label>Last VAT quarter filed (period end)</label><input type="date" name="vat_last" value="{{c.vat_last or ''}}"></div>
+<div><label>Payroll pay day (1–31)</label><input type="text" name="pay_day" value="{{c.pay_day or ''}}"></div>
+<div><label>Last FPS submitted (pay date)</label><input type="date" name="fps_last" value="{{c.fps_last or ''}}"></div>
 {% if not (c.ch or {}).refreshed %}<div><label>Accounts due (until CH refresh)</label><input type="date" name="accounts_due" value="{{(c.ch or {}).accounts_due or ''}}"></div>
 <div><label>Accounts made up to</label><input type="date" name="made_up_to" value="{{(c.ch or {}).made_up_to or ''}}"></div>
 <div><label>Confirmation statement due</label><input type="date" name="cs_due" value="{{(c.ch or {}).cs_due or ''}}"></div>{% endif %}{% endif %}
@@ -1173,8 +1454,39 @@ COMPANY = r"""{% extends "base" %}{% block body %}""" + STYLE + r"""<div class="
 <div><label><input type="checkbox" name="active" {{'checked' if c.active!=False}}> Active client</label></div>
 </div><label>Notes</label><textarea name="notes" rows="3">{{c.notes or ''}}</textarea>
 <p><button class="btn">Save details</button></p></form>
+<h2 style="margin-top:22px;color:#b91c1c">Delete company</h2>
+<form method="post" class="filterbar" onsubmit="return confirm('Delete {{c.name}} from the tracker? It can be restored from Removed for 30 days.')">
+<input type="hidden" name="action" value="delete"><input type="text" name="confirm" placeholder="Type the company name to confirm" style="max-width:340px">
+<button class="btn small" style="background:#b91c1c">Delete</button></form>
 {% if hist %}<h2 style="margin-top:22px">History</h2><table>{% for h in hist %}<tr><td style="white-space:nowrap">{{fmt(h.at)}} {{h.at[11:16]}}</td><td>{{h.msg}}</td></tr>{% endfor %}</table>{% endif %}
 </div>""" + STATUS_JS + r"""{% endblock %}"""
+
+OUTBOX = r"""{% extends "base" %}{% block body %}""" + STYLE + r"""<div class="card tk">""" + NAV.replace("page==", "'outbox'==") + r"""
+<h1>Send reminders</h1>
+<p class="muted">Everything due in the next {{days}} days (and anything past its date) that hasn't been reminded in the last 7 days – one message per company, earliest first.
+WhatsApp messages go out from the WhatsApp run on the Mac (it reads this list and ticks each one off), or press <b>Copy</b> and paste into the group yourself, then <b>Mark sent</b>.
+Companies with no WhatsApp group get an e-mail from here. Nothing is sent without a press.</p>
+<form class="filterbar"><label>Window</label><select name="days" onchange="this.form.submit()">{% for x in (7,14,30,60,90) %}<option {{'selected' if x==days}}>{{x}}</option>{% endfor %}</select></form>
+<p><b>{{rows|length}}</b> companies · {{rows|selectattr('via','equalto','whatsapp')|list|length}} WhatsApp · {{rows|selectattr('via','equalto','email')|list|length}} e-mail · {{rows|selectattr('via','equalto','none')|list|length}} no contact</p>
+<table><tr><th>First due</th><th>Company</th><th>Send to</th><th>Message</th><th></th></tr>
+{% for g in rows %}<tr><td style="white-space:nowrap">{{fmt(g.first_due)}}</td><td><a href="/tracker/c/{{g.cid}}">{{g.company}}</a><br><span class="muted tiny">{{g['items']|length}} item(s)</span></td>
+<td>{% if g.wa_group %}💬 {{g.wa_group}}{% elif g.wa_phone %}💬 {{g.wa_phone}}{% elif g.email %}✉ {{g.email}}{% else %}<span class="pill late">No contact – add one</span>{% endif %}</td>
+<td style="min-width:320px"><div class="rem" id="ob{{loop.index}}">{{g.message}}</div></td>
+<td style="min-width:160px"><div class="btnrow">
+{% if g.via!='email' %}<button class="btn small secondary" type="button" onclick="tkCopy('ob{{loop.index}}')">Copy</button>
+{% if g.wa_phone %}<a class="btn small secondary" target="_blank" href="https://wa.me/{{g.wa_phone|replace('+','')|replace(' ','')}}?text={{g.message|urlencode}}">WhatsApp</a>{% endif %}
+<form method="post"><input type="hidden" name="keys" value="{{g['keys']|join(',')}}"><input type="hidden" name="via" value="whatsapp"><button class="btn small">Mark sent</button></form>{% endif %}
+{% if g.email %}<form method="post" onsubmit="return confirm('E-mail this to {{g.email}}?')"><input type="hidden" name="keys" value="{{g['keys']|join(',')}}"><input type="hidden" name="via" value="email">
+<input type="hidden" name="to" value="{{g.email}}"><input type="hidden" name="body" value="{{g.message}}"><button class="btn small">E-mail</button></form>{% endif %}</div></td></tr>{% endfor %}</table>
+</div>""" + STATUS_JS + r"""{% endblock %}"""
+
+REMOVED = r"""{% extends "base" %}{% block body %}""" + STYLE + r"""<div class="card tk">""" + NAV.replace("page==", "'removed'==") + r"""
+<h1>Removed companies</h1><p class="muted">Deleted companies stay here for 30 days and can be restored with everything they had.</p>
+<table><tr><th>Company</th><th>Number</th><th>Client / group</th><th>Deleted</th><th></th></tr>
+{% for c in rows %}<tr><td>{{c.name}}</td><td>{{c.number or ''}}</td><td>{{c.group or ''}}</td><td>{{fmt(c.removed_at)}}</td>
+<td><form method="post"><input type="hidden" name="cid" value="{{c.id}}"><button class="btn small secondary">Restore</button></form></td></tr>{% endfor %}</table>
+{% if not rows %}<p class="muted">Nothing removed.</p>{% endif %}
+</div>{% endblock %}"""
 
 NEW = r"""{% extends "base" %}{% block body %}""" + STYLE + r"""<div class="card tk">""" + NAV.replace("page==", "'new'==") + r"""
 <h1>Add a company</h1><form method="post" style="max-width:520px">
@@ -1182,6 +1494,10 @@ NEW = r"""{% extends "base" %}{% block body %}""" + STYLE + r"""<div class="card
 <label>Jurisdiction</label><select name="jurisdiction">{% for k,v in JURIS.items() %}<option value="{{k}}">{{v}}</option>{% endfor %}</select>
 <label>Company number (UK – dates load from Companies House)</label><input type="text" name="number">
 <label>Client / group / reseller</label><input type="text" name="group">
+<label>Business type</label><select name="etype"><option value="">–</option>{% for x in ETYPES %}<option>{{x}}</option>{% endfor %}</select>
+<label>Client e-mail</label><input type="text" name="email">
+<label>WhatsApp group (exact name) or number</label><input type="text" name="wa_group">
+<label>Work we do (ACC, CT, VAT, CS, PAYE, SA…)</label><input type="text" name="services">
 <p><button class="btn">Add</button></p></form></div>{% endblock %}"""
 
 IMPORT = r"""{% extends "base" %}{% block body %}""" + STYLE + r"""<div class="card tk">""" + NAV.replace("page==", "'import'==") + r"""
