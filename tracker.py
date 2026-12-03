@@ -1041,7 +1041,9 @@ def company(cid):
     for r in rows:
         r["reminder"] = reminder_text(r, s)
     hist = [h for h in d.get("log", []) if h.get("cid") == cid][-30:][::-1]
-    return render_template_string(COMPANY, **_ctx(c=c, rows=rows, hist=hist, s=s, ch_key=bool(os.environ.get("CH_API_KEY"))))
+    g = (outbox_rows(d, 60, only=cid, skip_recent=False) or [None])[0]
+    sent = sorted(({"key": k, **v} for k, v in d["sent"].items() if k.startswith(cid + "|")), key=lambda x: x["at"], reverse=True)[:10]
+    return render_template_string(COMPANY, **_ctx(c=c, rows=rows, hist=hist, s=s, g=g, sent=sent, ch_key=bool(os.environ.get("CH_API_KEY"))))
 
 
 @bp.post("/tracker/c/<cid>/remind")
@@ -1187,21 +1189,23 @@ def removed():
     return render_template_string(REMOVED, **_ctx(rows=rows))
 
 
-def outbox_rows(d: dict, days: int = 30) -> list[dict]:
+def outbox_rows(d: dict, days: int = 30, only: str | None = None, skip_recent: bool = True) -> list[dict]:
     """Open deadlines due within `days` (or overdue) not reminded in the last 7 days – grouped per company, oldest first."""
     today = _today()
     s = d["settings"]
     per = {}
     for r in all_rows(d, today):
+        if only and r["cid"] != only:
+            continue
         if r["status"] in CLOSED or r["days"] is None or r["days"] > days or r["kind"] in ("CTPAY", "PAYEPAY"):
             continue
         last = d["sent"].get(r["key"], {}).get("at", "")
-        if last and last >= (dt.datetime.now() - dt.timedelta(days=7)).isoformat():
+        if skip_recent and last and last >= (dt.datetime.now() - dt.timedelta(days=7)).isoformat():
             continue
         c = d["companies"][r["cid"]]
         if "yasaar" in (c.get("name", "") + c.get("group", "")).lower():
             continue
-        if "strike" in ((c.get("ch") or {}).get("status") or "").lower():     # strike-off cases: Usama decides first
+        if not only and "strike" in ((c.get("ch") or {}).get("status") or "").lower():     # strike-off cases: Usama decides first
             continue
         r["text"] = reminder_text(r, s)
         per.setdefault(r["cid"], {"cid": r["cid"], "company": c.get("name"), "wa_group": c.get("wa_group", ""),
@@ -1265,7 +1269,7 @@ def outbox():
                 mark_sent(d, keys, via)
                 flash("Marked as sent.")
             save(d)
-        return redirect("/tracker/outbox")
+        return redirect(request.referrer or "/tracker/outbox")
     d = load()
     days = int(request.args.get("days", 30) or 30)
     return render_template_string(OUTBOX, **_ctx(rows=outbox_rows(d, days), days=days))
@@ -1410,6 +1414,25 @@ COMPANIES = r"""{% extends "base" %}{% block body %}""" + STYLE + r"""<div class
 <td>{{c.wa_group or ''}}{% if c.wa_group and c.email %}<br>{% endif %}<span class="muted tiny">{{c.email or ''}}</span>{% if not c.wa_group and not c.email %}<span class="muted">–</span>{% endif %}</td></tr>{% endfor %}</table>
 </div>""" + STATUS_JS + r"""{% endblock %}"""
 
+SEND_BTNS = r"""<div class="btnrow">
+<button class="btn small" type="button" onclick="tkWa('{N}','{{g.wa_phone or ''}}','{{g.wa_group|e}}')" title="Copies the draft and opens WhatsApp{{' chat ' + g.wa_phone if g.wa_phone else ' – paste it in the group' }}">💬 WhatsApp</button>
+<form method="post" onsubmit="return tkMail(this,'{N}')"><input type="hidden" name="keys" value="{{g['keys']|join(',')}}"><input type="hidden" name="via" value="email">
+<input type="text" name="to" value="{{g.email or ''}}" placeholder="client e-mail" style="width:100%;margin:4px 0;font-size:12px"><input type="hidden" name="body"><button class="btn small">✉ E-mail</button></form>
+<form method="post"><input type="hidden" name="keys" value="{{g['keys']|join(',')}}"><input type="hidden" name="via" value="whatsapp"><button class="btn small secondary">✓ Mark sent</button></form>
+<button class="btn small secondary" type="button" onclick="tkCopyTa('{N}')">Copy</button></div>"""
+
+SEND_JS = r"""<script>
+function tkCopyTa(id){const t=document.getElementById(id);t.select();navigator.clipboard&&navigator.clipboard.writeText(t.value);}
+function tkWa(id,phone,group){const t=document.getElementById(id).value;navigator.clipboard&&navigator.clipboard.writeText(t);
+ const u=phone?('https://wa.me/'+phone.replace(/[^0-9]/g,'')+'?text='+encodeURIComponent(t)):'https://web.whatsapp.com/';
+ if(!phone&&group){alert('Draft copied. Open the group "'+group+'" in WhatsApp and paste (Ctrl/Cmd+V), then press Mark sent.');}
+ window.open(u,'_blank');}
+function tkMail(f,id){f.body.value=document.getElementById(id).value;if(!f.to.value||f.to.value.indexOf('@')<0){alert('Add the client e-mail first.');return false;}
+ return confirm('E-mail this draft to '+f.to.value+'?');}
+let tkTyping=false;document.addEventListener('input',e=>{if(e.target.classList.contains('draft'))tkTyping=true;});
+setInterval(()=>{if(!tkTyping&&document.visibilityState==='visible')location.reload();},300000);
+</script>"""
+
 COMPANY = r"""{% extends "base" %}{% block body %}""" + STYLE + r"""<div class="card tk">""" + NAV.replace("page==", "''==") + r"""
 <p><a href="/tracker/companies">← Companies</a></p>
 <h1 style="margin-bottom:2px">{{c.name}}</h1>
@@ -1417,6 +1440,13 @@ COMPANY = r"""{% extends "base" %}{% block body %}""" + STYLE + r"""<div class="
 {% if c.jurisdiction=='UK' and c.number %}<form method="post" style="display:inline"><input type="hidden" name="action" value="ch"><button class="btn small secondary" {{'disabled' if not ch_key}} title="{{'' if ch_key else 'CH_API_KEY is not set'}}">↻ Refresh from Companies House</button></form>
 <a class="btn small secondary" target="_blank" href="https://find-and-update.company-information.service.gov.uk/company/{{c.number}}">Open on Companies House</a>
 <a class="btn small secondary" href="/company?name={{c.name|urlencode}}">Company file</a>{% endif %}
+<h2 style="margin-top:22px">Message the client</h2>
+{% if g %}<p class="muted" style="margin-top:0">Draft for everything open in the next 60 days – edit it, then send by WhatsApp or e-mail. Sending marks these deadlines "Waiting on client".
+{% if c.wa_group %}WhatsApp group: <b>{{c.wa_group}}</b>.{% endif %}</p>
+<div style="display:flex;gap:12px;flex-wrap:wrap"><textarea class="draft" id="cdraft" rows="8" style="flex:1;min-width:320px;font-size:13px">{{g.message}}</textarea>
+<div style="min-width:200px">""" + SEND_BTNS.replace("{N}", "cdraft").replace('<form method="post"', '<form method="post" action="/tracker/outbox"') + r"""</div></div>
+{% else %}<p class="muted">Nothing open in the next 60 days – no message needed.</p>{% endif %}
+{% if sent %}<p class="muted tiny">Last sent: {% for x in sent[:3] %}{{fmt(x.at)}} via {{x.via}}{{' to ' + x.to if x.to}}{{' · ' if not loop.last}}{% endfor %}</p>{% endif %}
 <h2 style="margin-top:22px">Deadlines</h2>
 <table><tr><th>Due</th><th>What is due</th><th>Status</th><th>Note</th><th>Reminder</th></tr>
 {% for r in rows %}<tr data-key="{{r.key}}" class="{{'closed' if r.status in CLOSED}}"><td style="white-space:nowrap">{{duep(r)}}</td>
@@ -1462,7 +1492,7 @@ COMPANY = r"""{% extends "base" %}{% block body %}""" + STYLE + r"""<div class="
 <input type="hidden" name="action" value="delete"><input type="text" name="confirm" placeholder="Type the company name to confirm" style="max-width:340px">
 <button class="btn small" style="background:#b91c1c">Delete</button></form>
 {% if hist %}<h2 style="margin-top:22px">History</h2><table>{% for h in hist %}<tr><td style="white-space:nowrap">{{fmt(h.at)}} {{h.at[11:16]}}</td><td>{{h.msg}}</td></tr>{% endfor %}</table>{% endif %}
-</div>""" + STATUS_JS + r"""{% endblock %}"""
+</div>""" + STATUS_JS + SEND_JS + r"""{% endblock %}"""
 
 OUTBOX = r"""{% extends "base" %}{% block body %}""" + STYLE + r"""<div class="card tk">""" + NAV.replace("page==", "'outbox'==") + r"""
 <h1>Send reminders</h1>
@@ -1474,14 +1504,10 @@ Companies with no WhatsApp group get an e-mail from here. Nothing is sent withou
 <table><tr><th>First due</th><th>Company</th><th>Send to</th><th>Message</th><th></th></tr>
 {% for g in rows %}<tr><td style="white-space:nowrap">{{fmt(g.first_due)}}</td><td><a href="/tracker/c/{{g.cid}}">{{g.company}}</a><br><span class="muted tiny">{{g['items']|length}} item(s)</span></td>
 <td>{% if g.wa_group %}💬 {{g.wa_group}}{% elif g.wa_phone %}💬 {{g.wa_phone}}{% elif g.email %}✉ {{g.email}}{% else %}<span class="pill late">No contact – add one</span>{% endif %}</td>
-<td style="min-width:320px"><div class="rem" id="ob{{loop.index}}">{{g.message}}</div></td>
-<td style="min-width:160px"><div class="btnrow">
-{% if g.via!='email' %}<button class="btn small secondary" type="button" onclick="tkCopy('ob{{loop.index}}')">Copy</button>
-{% if g.wa_phone %}<a class="btn small secondary" target="_blank" href="https://wa.me/{{g.wa_phone|replace('+','')|replace(' ','')}}?text={{g.message|urlencode}}">WhatsApp</a>{% endif %}
-<form method="post"><input type="hidden" name="keys" value="{{g['keys']|join(',')}}"><input type="hidden" name="via" value="whatsapp"><button class="btn small">Mark sent</button></form>{% endif %}
-{% if g.email %}<form method="post" onsubmit="return confirm('E-mail this to {{g.email}}?')"><input type="hidden" name="keys" value="{{g['keys']|join(',')}}"><input type="hidden" name="via" value="email">
-<input type="hidden" name="to" value="{{g.email}}"><input type="hidden" name="body" value="{{g.message}}"><button class="btn small">E-mail</button></form>{% endif %}</div></td></tr>{% endfor %}</table>
-</div>""" + STATUS_JS + r"""{% endblock %}"""
+<td style="min-width:360px"><textarea class="draft" id="ob{{loop.index}}" rows="6" style="width:100%;font-size:13px">{{g.message}}</textarea></td>
+<td style="min-width:190px">""" + SEND_BTNS.replace("{N}", "ob{{loop.index}}") + r"""</td></tr>{% endfor %}</table>
+<p class="muted tiny">This page refreshes itself every 5 minutes (unless you are typing in a draft), so new deadlines and anything ticked off by the Mac run show up on their own.</p>
+</div>""" + STATUS_JS + SEND_JS + r"""{% endblock %}"""
 
 REMOVED = r"""{% extends "base" %}{% block body %}""" + STYLE + r"""<div class="card tk">""" + NAV.replace("page==", "'removed'==") + r"""
 <h1>Removed companies</h1><p class="muted">Deleted companies stay here for 30 days and can be restored with everything they had.</p>
