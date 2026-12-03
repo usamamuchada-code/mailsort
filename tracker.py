@@ -977,6 +977,11 @@ def companies():
             continue
         if a.get("w") and not has_work(c, a.get("w")):
             continue
+        if a.get("due"):
+            n = nxt.get(cid)
+            dd = (n or {}).get("days")
+            if dd is None or (a.get("due") == "overdue" and dd >= 0) or (a.get("due") != "overdue" and dd > int(a.get("due"))):
+                continue
         if q and q not in " ".join(str(c.get(k, "")) for k in ("name", "number", "group", "wa_group", "state", "country", "notes")).lower():
             continue
         out.append({**c, "next": nxt.get(cid), "by": byk.get(cid, {}), "vatw": has_work(c, "vat"), "payew": has_work(c, "paye")})
@@ -1388,7 +1393,7 @@ HOME = r"""{% extends "base" %}{% block body %}""" + STYLE + r"""<div class="car
 <div class="stat"><a href="/tracker?win=all&s=Waiting on client"><b>{{counts['waiting']}}</b>Waiting on client</a></div>
 <div class="stat"><a href="/tracker?win=nodate"><b>{{counts['no date']}}</b>No date yet</a></div>
 </div>
-<form class="filterbar" method="get">
+<form class="filterbar" method="get" onchange="this.submit()">
 <select name="win">{% for v,l in [('overdue','Overdue only'),('7','Overdue + next 7 days'),('30','Overdue + next 30 days'),('90','Overdue + next 90 days'),('all','All dates'),('nodate','No date yet')] %}<option value="{{v}}" {{'selected' if win==v}}>{{l}}</option>{% endfor %}</select>
 <select name="j"><option value="">All jurisdictions</option>{% for k,v in JURIS.items() %}<option value="{{k}}" {{'selected' if a.j==k}}>{{v}}</option>{% endfor %}</select>
 <select name="w"><option value="">All clients</option><option value="vatpaye" {{'selected' if a.w=='vatpaye'}}>VAT or PAYE clients</option><option value="vat" {{'selected' if a.w=='vat'}}>VAT clients</option><option value="paye" {{'selected' if a.w=='paye'}}>PAYE clients</option><option value="none" {{'selected' if a.w=='none'}}>No VAT / PAYE</option></select>
@@ -1413,12 +1418,14 @@ COMPANIES = r"""{% extends "base" %}{% block body %}""" + STYLE + r"""<div class
 <h1>Companies</h1>
 <div class="statgrid">{% for k,v in sc.items() %}<div class="stat"><a href="/tracker/companies?shop={{'' if k=='Not checked' else k}}"><b>{{v}}</b>{{k}}</a></div>{% endfor %}</div>
 <p class="muted" style="margin-top:0">Shopify: whether the company – or the client / reseller who orders for it – is a customer on startitup.global.{% if d.shopify_last %} Last check {{fmt(d.shopify_last)}}.{% endif %}</p>
-<form class="filterbar" method="get">
+<form class="filterbar" method="get" onchange="this.submit()">
 <select name="j"><option value="">All jurisdictions</option>{% for k,v in JURIS.items() %}<option value="{{k}}" {{'selected' if a.j==k}}>{{v}}</option>{% endfor %}</select>
 <select name="shop"><option value="">Any Shopify status</option>{% for x in SHOPIFY_STATES if x %}<option {{'selected' if a.shop==x}}>{{x}}</option>{% endfor %}</select>
 <select name="w"><option value="">All work</option><option value="vatpaye" {{'selected' if a.w=='vatpaye'}}>VAT or PAYE clients</option>
 <option value="vat" {{'selected' if a.w=='vat'}}>VAT clients</option><option value="paye" {{'selected' if a.w=='paye'}}>PAYE clients</option>
 <option value="both" {{'selected' if a.w=='both'}}>VAT and PAYE</option><option value="none" {{'selected' if a.w=='none'}}>No VAT / PAYE</option></select>
+<select name="due"><option value="">Any due date</option><option value="overdue" {{'selected' if a.due=='overdue'}}>Overdue now</option>
+<option value="30" {{'selected' if a.due=='30'}}>Overdue or due in 30 days</option><option value="90" {{'selected' if a.due=='90'}}>Overdue or due in 90 days</option></select>
 <select name="sort"><option value="due">Most overdue first</option><option value="name" {{'selected' if a.sort=='name'}}>Name A–Z</option></select>
 <select name="act"><option value="1" {{'selected' if a.get('act','1')=='1'}}>Active</option><option value="0" {{'selected' if a.act=='0'}}>Not active</option><option value="all" {{'selected' if a.act=='all'}}>All</option></select>
 <input type="text" name="q" value="{{a.q or ''}}" placeholder="Search name, number, client, WhatsApp group…">
