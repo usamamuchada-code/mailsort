@@ -957,10 +957,12 @@ def companies():
     q = (a.get("q") or "").lower().strip()
     jur, shop, act = a.get("j", ""), a.get("shop", ""), a.get("act", "1")
     rows = all_rows(d)
-    nxt = {}
+    nxt, byk = {}, {}
     for r in rows:
         if r["status"] not in CLOSED and r["due"]:
             nxt.setdefault(r["cid"], r)
+            k = {"SA800": "ACC", "SA": "ACC"}.get(r["kind"], r["kind"])
+            byk.setdefault(r["cid"], {}).setdefault(k, r)
     out = []
     for cid, c in d["companies"].items():
         if act == "1" and not c.get("active", True):
@@ -973,7 +975,7 @@ def companies():
             continue
         if q and q not in " ".join(str(c.get(k, "")) for k in ("name", "number", "group", "wa_group", "state", "country", "notes")).lower():
             continue
-        out.append({**c, "next": nxt.get(cid)})
+        out.append({**c, "next": nxt.get(cid), "by": byk.get(cid, {})})
     def _ck(c):
         svc = (c.get("services") or "").upper()
         top = 0 if (c.get("vat") or c.get("pay_day") or "PAYE" in svc or "VAT" in svc) else 1
@@ -1400,11 +1402,12 @@ COMPANIES = r"""{% extends "base" %}{% block body %}""" + STYLE + r"""<div class
 <div class="btnrow" style="margin-bottom:10px"><form method="post" action="/tracker/shopify"><button class="btn small secondary">↻ Run Shopify check</button></form>
 <form method="post" action="/tracker/refresh"><button class="btn small secondary">↻ Refresh from Companies House</button></form></div>
 <p class="muted">{{rows|length}} companies</p>
-<table><tr><th>Company</th><th>Client / group</th><th>Status</th><th>Next deadline</th><th>Shopify</th><th>WhatsApp group</th></tr>
-{% for c in rows %}<tr><td><a href="/tracker/c/{{c.id}}"><b>{{c.name}}</b></a><br>{{jp(c.jurisdiction)}} <span class="muted">{{c.number or c.state or c.country or ''}}</span></td>
-<td>{{c.group}}</td><td>{% if c.jurisdiction=='UK' %}{{(c.ch or {}).status or '–'}}{% else %}{{'Active' if c.active!=False else 'Not active'}}{% endif %}</td>
-<td>{% if c.next %}{{c.next.label}}<br>{{duep(c.next)}}{% else %}<span class="muted">–</span>{% endif %}</td>
-<td>{{shp(c.shopify_status)}}{% if c.shopify_match %}<br><span class="muted tiny">{{c.shopify_match}}</span>{% endif %}</td><td>{{c.wa_group or '–'}}</td></tr>{% endfor %}</table>
+<table><tr><th>Company name</th><th>Company number</th><th>Client / group</th><th>Confirmation statement</th><th>Accounts</th><th>VAT return</th><th>PAYE submission (FPS)</th><th>Status</th><th>WhatsApp / e-mail</th></tr>
+{% for c in rows %}<tr><td><a href="/tracker/c/{{c.id}}"><b>{{c.name}}</b></a>{% if c.etype and c.etype!='Ltd' %}<br><span class="muted tiny">{{c.etype}}</span>{% endif %}</td>
+<td style="white-space:nowrap">{{c.number or c.state or c.country or '–'}}</td><td>{{c.group or '–'}}</td>
+{% for k in ('CS','ACC','VAT','FPS') %}<td style="white-space:nowrap">{% set r = c.by.get(k) %}{% if r %}{{duep(r)}}{% if k=='ACC' and r.kind!='ACC' %}<br><span class="muted tiny">{{r.label}}</span>{% endif %}{% else %}<span class="muted">–</span>{% endif %}</td>{% endfor %}
+<td>{% if c.jurisdiction=='UK' %}{{(c.ch or {}).status or '–'}}{% else %}{{'Active' if c.active!=False else 'Not active'}}{% endif %}</td>
+<td>{{c.wa_group or ''}}{% if c.wa_group and c.email %}<br>{% endif %}<span class="muted tiny">{{c.email or ''}}</span>{% if not c.wa_group and not c.email %}<span class="muted">–</span>{% endif %}</td></tr>{% endfor %}</table>
 </div>""" + STATUS_JS + r"""{% endblock %}"""
 
 COMPANY = r"""{% extends "base" %}{% block body %}""" + STYLE + r"""<div class="card tk">""" + NAV.replace("page==", "''==") + r"""
