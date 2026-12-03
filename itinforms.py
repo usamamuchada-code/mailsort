@@ -509,10 +509,10 @@ def scan_passport(data: bytes, filename: str, kind: str = "identity") -> dict:
     content = [{"type": "image", "source": {"type": "base64", "media_type": mt, "data": base64.b64encode(b).decode()}}
                for mt, b in _to_images(data, filename, _pdf_pages_for(data, kind))]
     content.append({"type": "text", "text": "Read this document and return the JSON."})
-    resp = client.messages.create(model=cfg.get("model") or os.environ.get("MAILSORT_MODEL", "claude-sonnet-4-5"),
+    resp = __import__("mailsort").ai_create(client, model=cfg.get("model") or os.environ.get("MAILSORT_MODEL", "claude-sonnet-4-5"),
                                   max_tokens=1600, system=SCAN_PROMPTS.get(kind, SCAN_SYSTEM),
                                   messages=[{"role": "user", "content": content}])
-    raw = resp.content[0].text.strip()
+    raw = __import__("mailsort").resp_text(resp)
     m = re.search(r"\{.*\}", raw, re.S)
     if not m:
         raise RuntimeError("The AI reply could not be read – type the details by hand.")

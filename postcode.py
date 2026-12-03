@@ -84,13 +84,13 @@ def _ai(street: str, city: str, region: str, country: str) -> dict | None:
     import anthropic
     client = anthropic.Anthropic(api_key=key)
     addr = ", ".join(x for x in (street, city, region, country) if x)
-    resp = client.messages.create(
+    resp = __import__("mailsort").ai_create(client, 
         model=cfg.get("model") or os.environ.get("MAILSORT_MODEL", "claude-sonnet-4-5"), max_tokens=200,
         system=("You give the official postal code for an address. Reply with ONLY JSON: "
                 '{"postcode": "", "confidence": "high|medium|low", "area": ""}. '
                 'Use the postal code of the town/area named. If you do not know it, return "postcode": "". Never guess.'),
         messages=[{"role": "user", "content": addr}])
-    m = re.search(r"\{.*\}", resp.content[0].text, re.S)
+    m = re.search(r"\{.*\}", __import__("mailsort").resp_text(resp), re.S)
     if not m:
         return None
     d = json.loads(m.group(0))

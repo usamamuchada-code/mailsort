@@ -29,6 +29,26 @@ import fitz  # PyMuPDF
 
 # ----------------------------------------------------------------------------- helpers
 
+
+# ----------------------------------------------------------------------------- AI reply helpers (v47c)
+# Newer Claude models can reply with a "thinking" block before the text, so resp.content[0] is not
+# always text ("'ThinkingBlock' object has no attribute 'text'"). Always read the text blocks, and ask
+# for no thinking (these are short JSON answers; thinking would also use up the small max_tokens).
+
+def resp_text(resp) -> str:
+    return "".join(getattr(b, "text", "") or "" for b in (resp.content or []) if getattr(b, "type", "") == "text").strip()
+
+
+def ai_create(client, **kw):
+    """client.messages.create with thinking switched off; retries without the switch if a model rejects it."""
+    import anthropic
+    try:
+        return client.messages.create(thinking={"type": "disabled"}, **kw)
+    except (anthropic.BadRequestError, TypeError) as ex:
+        if "thinking" not in str(ex).lower():
+            raise
+        return client.messages.create(**kw)
+
 def slug(s: str, n: int = 60) -> str:
     s = re.sub(r"[^A-Za-z0-9]+", "_", s or "").strip("_")
     return (s or "unknown")[:n]
@@ -149,11 +169,11 @@ def classify_pages_with_ai(pages: list[dict], client_names: list[str], model: st
             content.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
                                                         "data": base64.b64encode(p["_img"]).decode()}})
         content.append({"type": "text", "text": user})
-        resp = client.messages.create(
+        resp = ai_create(client,
             model=model, max_tokens=400, system=CLASSIFY_SYSTEM,
             messages=[{"role": "user", "content": content}],
         )
-        raw = resp.content[0].text.strip()
+        raw = resp_text(resp)
         raw = re.sub(r"^```(?:json)?|```$", "", raw, flags=re.M).strip()
         try:
             data = json.loads(raw)
@@ -413,9 +433,9 @@ def ai_verify_match(letter: dict, candidates: list[dict], model: str, api_key: s
             f"FULL ADDRESS ON LETTER: {letter.get('address') or '(none)'}\n"
             f"UNIT NUMBER FOUND ON LETTER: {letter.get('unit') or '(none)'}\n\n"
             f"CANDIDATE CLIENTS:\n{listing}")
-    resp = client.messages.create(model=model, max_tokens=200, system=VERIFY_SYSTEM,
+    resp = ai_create(client, model=model, max_tokens=200, system=VERIFY_SYSTEM,
                                   messages=[{"role": "user", "content": user}])
-    raw = re.sub(r"^```(?:json)?|```$", "", resp.content[0].text.strip(), flags=re.M).strip()
+    raw = re.sub(r"^```(?:json)?|```$", "", resp_text(resp), flags=re.M).strip()
     try:
         d = json.loads(raw)
         i = int(d.get("choice") or 0)

@@ -153,9 +153,9 @@ def read_slip(data: bytes, filename: str = "") -> dict:
             content = [{"type": "image", "source": {"type": "base64", "media_type": mt, "data": base64.b64encode(b).decode()}}
                        for mt, b in imgs]
             content.append({"type": "text", "text": "Read this postage slip and return the JSON."})
-            resp = client.messages.create(model=cfg.get("model") or os.environ.get("MAILSORT_MODEL", "claude-sonnet-4-5"),
+            resp = __import__("mailsort").ai_create(client, model=cfg.get("model") or os.environ.get("MAILSORT_MODEL", "claude-sonnet-4-5"),
                                           max_tokens=600, system=PROMPT, messages=[{"role": "user", "content": content}])
-            m = re.search(r"\{.*\}", resp.content[0].text, re.S)
+            m = re.search(r"\{.*\}", __import__("mailsort").resp_text(resp), re.S)
             if m:
                 d, method = json.loads(m.group(0)), "ai"
         except Exception as ex:

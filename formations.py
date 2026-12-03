@@ -1227,9 +1227,9 @@ def ai_read(m: dict) -> dict:
     content = [{"type": "image", "source": {"type": "base64", "media_type": mt, "data": base64.b64encode(b).decode()}}
                for mt, b in imgs]
     content.append({"type": "text", "text": "Read these documents and return the JSON."})
-    resp = client.messages.create(model=cfg.get("model") or os.environ.get("MAILSORT_MODEL", "claude-sonnet-4-5"),
+    resp = __import__("mailsort").ai_create(client, model=cfg.get("model") or os.environ.get("MAILSORT_MODEL", "claude-sonnet-4-5"),
                                   max_tokens=3000, system=READ_SYSTEM, messages=[{"role": "user", "content": content}])
-    raw = resp.content[0].text.strip()
+    raw = __import__("mailsort").resp_text(resp)
     mm = re.search(r"\{.*\}", raw, re.S)
     if not mm:
         raise RuntimeError("The AI reply could not be read – type the details by hand.")

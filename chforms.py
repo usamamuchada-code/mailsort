@@ -1,5 +1,5 @@
 """
-Company forms tab (v30b; v41a postage & tracking slips) – Companies House change forms + SIU proof-of-address letters.
+Company forms tab (v30b; v41a postage & tracking slips; v47a RP07 packs in rp07.py) – Companies House change forms + SIU proof-of-address letters.
 
 Self-contained add-on: app.py only imports this file and calls register(app).
 Nothing in the mail-sorting system is touched.
@@ -596,6 +596,8 @@ def forms_generate():
 def forms_job(job):
     d = _job_dir(job)
     meta = json.loads((d / "job.json").read_text())
+    if meta.get("kind") == "rp07":                     # v47a RP07 packs have their own page
+        return redirect(f"/forms/rp07/job/{job}")
     return render_template_string(JOB_PAGE, m=meta, docs=DOCS, ship_to=SHIP_TO, track_url=_track_url)
 
 
@@ -730,6 +732,11 @@ def forms_zip(job):
 def register(app):
     OUT.mkdir(parents=True, exist_ok=True)
     app.register_blueprint(bp)
+    try:                                               # v47a RP07 packs (client left -> default address)
+        import rp07
+        rp07.register(app)
+    except Exception as _ex:
+        print(f"[chforms] RP07 packs not loaded: {_ex}", flush=True)
 
 
 # ----------------------------------------------------------------------------- pages
@@ -746,7 +753,8 @@ input[type=date],select{width:100%;padding:8px;border:1px solid #cbd5e1;border-r
 .step{display:inline-flex;width:24px;height:24px;border-radius:50%;background:#111;color:#fff;font-size:13px;align-items:center;justify-content:center;margin-right:8px}
 .addrprev{background:#f7f7f7;border:1px solid var(--line);border-radius:8px;padding:10px 14px;font-size:13px;line-height:1.5}
 </style>
-<div class="card"><h1>Company forms</h1>
+<div class="card"><h1 style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">Company forms
+<a class="btn" href="/forms/rp07" style="font-size:14px">RP07 – client left → default address</a></h1>
 <p class="muted">Creates Companies House change forms (AD01, CH01, PSC04) and our proof-of-address letters, filled from the
 Companies House register. Templates are used exactly as supplied – only the client details are filled in.</p>
 {% if missing %}<div class="bad">Template file(s) missing from the <b>chforms_templates</b> folder on GitHub: {{ missing|join(', ') }}</div>{% endif %}
