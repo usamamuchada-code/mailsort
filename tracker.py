@@ -364,10 +364,12 @@ def tkey(cid: str, t: dict) -> str:
     return f"{cid}|{t['kind']}|{t.get('tid') or ''}|{t['due']}"
 
 
-def all_rows(d: dict, today: dt.date | None = None) -> list[dict]:
+def all_rows(d: dict, today: dt.date | None = None, include_muted: bool = False) -> list[dict]:
     today = today or _today()
     rows = []
     for cid, c in d["companies"].items():
+        if c.get("alerts_off") and not include_muted:
+            continue
         for t in deadlines(c, today):
             k = tkey(cid, t)
             st = d["status"].get(k, {})
@@ -897,11 +899,16 @@ def home():
     PRI = {"VAT": 0, "FPS": 0, "PAYEPAY": 0, "ACC": 1, "CTPAY": 1, "CT600": 1, "SA800": 1}
     for r in shown:
         r["pri"] = PRI.get(r["kind"], 2)
-    if a.get("sort", "pri") == "pri":      # VAT / PAYE first, then accounts / CT, then the rest – most overdue first in each
-        shown.sort(key=lambda r: (r["pri"], r["due"] or "9999", r["company"].lower()))
+    if a.get("sort", "pri") == "pri":
+        # 1) everything past its date, most days late first; 2) then VAT/PAYE, accounts/CT, the rest – soonest first
+        for r in shown:
+            if r["alert"] == "overdue":
+                r["pri"] = -1
+        shown.sort(key=lambda r: (r["pri"], (r["days"] if r["days"] is not None else 99999), r["company"].lower()))
+    muted = sorted((c for c in d["companies"].values() if c.get("alerts_off")), key=lambda c: c.get("name", "").lower())
     groups = sorted({c.get("group", "") for c in d["companies"].values() if c.get("group")})
     return render_template_string(HOME, **_ctx(rows=shown[:800], total=len(shown), counts=counts, a=a, win=win, st=st,
-                                               groups=groups, ncomp=len(d["companies"]), s=d["settings"], d=d))
+                                               groups=groups, ncomp=len(d["companies"]), s=d["settings"], d=d, muted=muted))
 
 
 def _roll_forward(d: dict, cid: str, k: str):
@@ -931,6 +938,25 @@ def _roll_forward(d: dict, cid: str, k: str):
                 ch["made_up_to"] = add_months(pdate(ch["made_up_to"]), 12).isoformat()
             ch["rolled"] = _now()      # the next Companies House refresh replaces these with the real dates
     _log(d, f"{kind} {due} marked done – next period set up", cid)
+
+
+@bp.post("/tracker/alerts")
+def alerts_toggle():
+    cid = request.form.get("cid", "")
+    on = request.form.get("on") == "1"
+    with _LOCK:
+        d = load()
+        c = d["companies"].get(cid) or abort(404)
+        if on:
+            c.pop("alerts_off", None)
+            _log(d, "Alerts turned back on", cid)
+            flash(f"Alerts for {c.get('name')} are back on.")
+        else:
+            c["alerts_off"] = _now()
+            _log(d, "All alerts deleted for this company", cid)
+            flash(f"All alerts for {c.get('name')} deleted. Turn them back on from the company page or the list at the bottom of Deadlines.")
+        save(d)
+    return redirect(request.referrer or "/tracker")
 
 
 @bp.post("/tracker/status")
@@ -1057,7 +1083,7 @@ def company(cid):
                     flash(f"Companies House refresh failed: {e}")
             save(d)
             return redirect(f"/tracker/c/{cid}")
-    rows = [r for r in all_rows(d) if r["cid"] == cid]
+    rows = [r for r in all_rows(d, include_muted=True) if r["cid"] == cid]
     s = d["settings"]
     for r in rows:
         r["reminder"] = reminder_text(r, s)
@@ -1433,7 +1459,7 @@ HOME = r"""{% extends "base" %}{% block body %}""" + STYLE + r"""<div class="car
 <select name="win">{% for v,l in [('overdue','Overdue only'),('7','Overdue + next 7 days'),('30','Overdue + next 30 days'),('90','Overdue + next 90 days'),('all','All dates'),('nodate','No date yet')] %}<option value="{{v}}" {{'selected' if win==v}}>{{l}}</option>{% endfor %}</select>
 <select name="j"><option value="">All jurisdictions</option>{% for k,v in JURIS.items() %}<option value="{{k}}" {{'selected' if a.j==k}}>{{v}}</option>{% endfor %}</select>
 <select name="w"><option value="">All clients</option><option value="vatpaye" {{'selected' if a.w=='vatpaye'}}>VAT or PAYE clients</option><option value="vat" {{'selected' if a.w=='vat'}}>VAT clients</option><option value="paye" {{'selected' if a.w=='paye'}}>PAYE clients</option><option value="none" {{'selected' if a.w=='none'}}>No VAT / PAYE</option></select>
-<select name="sort"><option value="pri">VAT & PAYE first</option><option value="due" {{'selected' if a.sort=='due'}}>Date only</option></select>
+<select name="sort"><option value="pri">Overdue (most days late) → VAT & PAYE → accounts → rest</option><option value="due" {{'selected' if a.sort=='due'}}>Date only</option></select>
 <select name="k"><option value="">All deadline types</option>{% for k,v in KINDS.items() %}<option value="{{k}}" {{'selected' if a.k==k}}>{{v}}</option>{% endfor %}</select>
 <select name="s"><option value="open" {{'selected' if st=='open'}}>Open (not done)</option><option value="all" {{'selected' if st=='all'}}>Any status</option>{% for x in STATUSES %}<option {{'selected' if st==x}}>{{x}}</option>{% endfor %}</select>
 <select name="g"><option value="">All clients / groups</option>{% for g in groups %}<option {{'selected' if a.g==g}}>{{g}}</option>{% endfor %}</select>
@@ -1443,12 +1469,15 @@ HOME = r"""{% extends "base" %}{% block body %}""" + STYLE + r"""<div class="car
 <div class="btnrow" style="margin-bottom:10px"><form method="post" action="/tracker/refresh"><button class="btn small secondary" title="Reload accounts and confirmation statement dates for every UK company">↻ Refresh from Companies House</button></form>
 <form method="post" action="/tracker/shopify"><button class="btn small secondary" title="Check every active company against Shopify customers">↻ Run Shopify check</button></form></div>
 <p class="muted">{{total}} deadline{{'' if total==1 else 's'}}{% if total > rows|length %} – showing the first {{rows|length}}{% endif %}. Change a status or type a note: it saves at once.</p>
-<table><tr><th>Due</th><th>Company / client</th><th>What is due</th><th>Client / group</th><th>Status</th><th>Note</th></tr>
-{% for r in rows %}{% if a.get('sort','pri')=='pri' and (loop.first or loop.previtem.pri != r.pri) %}<tr><td colspan="6" style="background:#f1f5f9;font-weight:700">{{ ['VAT & PAYE','Accounts & Corporation Tax','Confirmation statements & other'][r.pri] }}</td></tr>{% endif %}<tr data-key="{{r.key}}" class="{{'closed' if r.status in CLOSED}}">
+<table><tr><th>Due</th><th>Company / client</th><th>What is due</th><th>Client / group</th><th>Status</th><th>Note</th><th>Alerts</th></tr>
+{% for r in rows %}{% if a.get('sort','pri')=='pri' and (loop.first or loop.previtem.pri != r.pri) %}<tr><td colspan="7" style="background:#f1f5f9;font-weight:700">{{ 'Overdue now – most days late first' if r.pri == -1 else ['VAT & PAYE','Accounts & Corporation Tax','Confirmation statements & other'][r.pri] }}</td></tr>{% endif %}<tr data-key="{{r.key}}" class="{{'closed' if r.status in CLOSED}}">
 <td style="white-space:nowrap">{{duep(r)}}</td>
 <td><a href="/tracker/c/{{r.cid}}"><b>{{r.company}}</b></a><br>{{jp(r.jurisdiction)}}{% if r.wa %} <span class="muted tiny" title="WhatsApp group">💬 {{r.wa}}</span>{% endif %}</td>
-<td>{{r.label}}{% if r.note %}<br><span class="muted">{{r.note}}</span>{% endif %}</td><td>{{r.group}}</td>""" + STATUS_CELLS + r"""</tr>{% endfor %}</table>
+<td>{{r.label}}{% if r.note %}<br><span class="muted">{{r.note}}</span>{% endif %}</td><td>{{r.group}}</td>""" + STATUS_CELLS + r"""<td><form method="post" action="/tracker/alerts" onsubmit="return confirm('Delete ALL alerts for {{r.company|e}}? Its deadlines stop showing here and in Send reminders until you turn them back on.')"><input type="hidden" name="cid" value="{{r.cid}}"><button class="btn small secondary" title="Delete all alerts for this company">🗑 Delete</button></form></td></tr>{% endfor %}</table>
 {% if not rows %}<p class="muted">Nothing matches – try "All dates" or reset the filters.</p>{% endif %}
+{% if muted %}<h2 style="margin-top:22px">Alerts deleted ({{muted|length}})</h2><p class="muted tiny" style="margin-top:0">These companies' deadlines are hidden from Deadlines and Send reminders.</p>
+<table>{% for c in muted %}<tr><td><a href="/tracker/c/{{c.id}}">{{c.name}}</a></td><td class="muted tiny">deleted {{fmt(c.alerts_off)}}</td>
+<td><form method="post" action="/tracker/alerts"><input type="hidden" name="cid" value="{{c.id}}"><input type="hidden" name="on" value="1"><button class="btn small secondary">Turn alerts back on</button></form></td></tr>{% endfor %}</table>{% endif %}
 </div>""" + STATUS_JS + r"""{% endblock %}"""
 
 COMPANIES = r"""{% extends "base" %}{% block body %}""" + STYLE + r"""<div class="card tk">""" + NAV.replace("page==", "'companies'==") + r"""
@@ -1509,6 +1538,9 @@ COMPANY = r"""{% extends "base" %}{% block body %}""" + STYLE + r"""<div class="
 {% if c.jurisdiction=='UK' and c.number %}<form method="post" style="display:inline"><input type="hidden" name="action" value="ch"><button class="btn small secondary" {{'disabled' if not ch_key}} title="{{'' if ch_key else 'CH_API_KEY is not set'}}">↻ Refresh from Companies House</button></form>
 <a class="btn small secondary" target="_blank" href="https://find-and-update.company-information.service.gov.uk/company/{{c.number}}">Open on Companies House</a>
 <a class="btn small secondary" href="/company?name={{c.name|urlencode}}">Company file</a>{% endif %}
+<form method="post" action="/tracker/alerts" style="margin:10px 0">{% if c.alerts_off %}<span class="pill late">Alerts deleted {{fmt(c.alerts_off)}}</span>
+<input type="hidden" name="cid" value="{{c.id}}"><input type="hidden" name="on" value="1"> <button class="btn small">Turn alerts back on</button>
+{% else %}<input type="hidden" name="cid" value="{{c.id}}"><button class="btn small secondary" onclick="return confirm('Delete ALL alerts for {{c.name|e}}?')">🗑 Delete all alerts for this company</button>{% endif %}</form>
 <h2 style="margin-top:22px">Message the client</h2>
 {% if g %}<p class="muted" style="margin-top:0">Draft for everything open in the next 60 days – edit it, then send by WhatsApp or e-mail. Sending marks these deadlines "Waiting on client".
 {% if c.wa_group %}WhatsApp group: <b>{{c.wa_group}}</b>.{% endif %}</p>
