@@ -59,7 +59,7 @@ _SEND = {"fn": None}
 _BG = {"ch": {"running": False, "msg": ""}, "shopify": {"running": False, "msg": ""}}
 _AUTO = {"started": False}
 
-STATUSES = ["To do", "In progress", "Waiting on client", "Done / filed", "Not our job"]
+STATUSES = ["To do", "Order active", "In progress", "Waiting on client", "Done / filed", "Not our job"]
 CLOSED = ("Done / filed", "Not our job")
 ETYPES = ["Ltd", "LLP", "Partnership", "Sole trader", "LLC / Corp", "Other"]
 JURIS = {"UK": "UK company", "US": "US company", "OTHER": "Other country", "SA": "Individual (Self Assessment)"}
@@ -871,6 +871,7 @@ def home():
     jur, grp, kind, st = a.get("j", ""), a.get("g", ""), a.get("k", ""), a.get("s", "open")
     counts = {x: sum(1 for r in rows if r["alert"] == x) for x in ("overdue", "7", "30", "no date")}
     counts["waiting"] = sum(1 for r in rows if r["status"] == "Waiting on client")
+    counts["order"] = sum(1 for r in rows if r["status"] == "Order active")
 
     def keep(r):
         if jur and r["jurisdiction"] != jur:
@@ -940,6 +941,26 @@ def _roll_forward(d: dict, cid: str, k: str):
     _log(d, f"{kind} {due} marked done – next period set up", cid)
 
 
+@bp.post("/tracker/order")
+def order_active():
+    cid = request.form.get("cid", "")
+    kind = request.form.get("kind", "")
+    with _LOCK:
+        d = load()
+        c = d["companies"].get(cid) or abort(404)
+        n = 0
+        for r in all_rows(d, include_muted=True):
+            if r["cid"] == cid and r["status"] not in CLOSED and r["due"] and (not kind or r["kind"] == kind):
+                st = d["status"].get(r["key"], {"note": ""})
+                st.update(status="Order active", at=_now())
+                d["status"][r["key"]] = st
+                n += 1
+        _log(d, f"Order active set on {n} deadline(s)", cid)
+        save(d)
+    flash(f"{c.get('name')}: {n} deadline(s) set to Order active.")
+    return redirect(request.referrer or f"/tracker/c/{cid}")
+
+
 @bp.post("/tracker/alerts")
 def alerts_toggle():
     cid = request.form.get("cid", "")
@@ -991,6 +1012,7 @@ def companies():
     jur, shop, act = a.get("j", ""), a.get("shop", ""), a.get("act", "1")
     rows = all_rows(d)
     nxt, byk = {}, {}
+    ordered = {r["cid"] for r in rows if r["status"] == "Order active"}
     for r in rows:
         if r["status"] not in CLOSED and r["due"]:
             nxt.setdefault(r["cid"], r)
@@ -1010,6 +1032,8 @@ def companies():
             continue
         if a.get("w") and not has_work(c, a.get("w")):
             continue
+        if a.get("o") == "1" and cid not in ordered:
+            continue
         if a.get("due"):
             n = nxt.get(cid)
             dd = (n or {}).get("days")
@@ -1017,7 +1041,7 @@ def companies():
                 continue
         if q and q not in " ".join(str(c.get(k, "")) for k in ("name", "number", "group", "wa_group", "state", "country", "notes")).lower():
             continue
-        out.append({**c, "next": nxt.get(cid), "by": byk.get(cid, {}), "vatw": has_work(c, "vat"), "payew": has_work(c, "paye")})
+        out.append({**c, "next": nxt.get(cid), "by": byk.get(cid, {}), "vatw": has_work(c, "vat"), "payew": has_work(c, "paye"), "ordered": cid in ordered})
     for c in out:
         c["tier"] = tier(c, c["by"])
     def _ck(c):     # VAT/PAYE clients, then accounts due, then the rest – most overdue first in each
@@ -1262,7 +1286,7 @@ def outbox_rows(d: dict, days: int = 30, only: str | None = None, skip_recent: b
     for r in all_rows(d, today):
         if only and r["cid"] != only:
             continue
-        if r["status"] in CLOSED or r["days"] is None or r["days"] > days or r["kind"] in ("CTPAY", "PAYEPAY"):
+        if r["status"] in CLOSED or r["status"] == "Order active" or r["days"] is None or r["days"] > days or r["kind"] in ("CTPAY", "PAYEPAY"):
             continue
         last = d["sent"].get(r["key"], {}).get("at", "")
         if skip_recent and last and last >= (dt.datetime.now() - dt.timedelta(days=7)).isoformat():
@@ -1441,7 +1465,9 @@ function tkCopy(id){ var t=document.getElementById(id).innerText; navigator.clip
   var m=[j.ch.msg,j.shopify.msg].filter(Boolean).join(' · '); if(m) b.textContent=m; if(j.ch.running||j.shopify.running) setTimeout(poll,3000); }); })();
 </script>"""
 
-STATUS_CELLS = r"""<td><select class="st" onchange="tkSave(this)">{% for x in STATUSES %}<option {{'selected' if x==r.status}}>{{x}}</option>{% endfor %}</select></td>
+STATUS_CELLS = r"""<td><select class="st" onchange="tkSave(this)">{% for x in STATUSES %}<option {{'selected' if x==r.status}}>{{x}}</option>{% endfor %}</select>
+{% if r.status != 'Order active' and r.status not in CLOSED %}<button type="button" class="btn small secondary" style="margin-top:4px;white-space:nowrap" title="Set this deadline to Order active"
+onclick="const s=this.parentNode.querySelector('select.st');s.value='Order active';tkSave(s);this.remove();">🛒 Order active</button>{% endif %}</td>
 <td class="note"><input class="nt" type="text" value="{{r.snote}}" placeholder="add a note…" onchange="tkSave(this)"><span class="saved"></span></td>"""
 
 HOME = r"""{% extends "base" %}{% block body %}""" + STYLE + r"""<div class="card tk">""" + NAV.replace("page==", "'due'==") + r"""
@@ -1453,6 +1479,7 @@ HOME = r"""{% extends "base" %}{% block body %}""" + STYLE + r"""<div class="car
 <div class="stat orange"><a href="/tracker?win=7"><b>{{counts['7']}}</b>Due in 7 days</a></div>
 <div class="stat yellow"><a href="/tracker?win=30"><b>{{counts['30']}}</b>Due in 8–30 days</a></div>
 <div class="stat"><a href="/tracker?win=all&s=Waiting on client"><b>{{counts['waiting']}}</b>Waiting on client</a></div>
+<div class="stat"><a href="/tracker?win=all&s=Order active"><b>{{counts['order']}}</b>Order active</a></div>
 <div class="stat"><a href="/tracker?win=nodate"><b>{{counts['no date']}}</b>No date yet</a></div>
 </div>
 <form class="filterbar" method="get" onchange="this.submit()">
@@ -1473,7 +1500,7 @@ HOME = r"""{% extends "base" %}{% block body %}""" + STYLE + r"""<div class="car
 {% for r in rows %}{% if a.get('sort','pri')=='pri' and (loop.first or loop.previtem.pri != r.pri) %}<tr><td colspan="7" style="background:#f1f5f9;font-weight:700">{{ 'Overdue now – most days late first' if r.pri == -1 else ['VAT & PAYE','Accounts & Corporation Tax','Confirmation statements & other'][r.pri] }}</td></tr>{% endif %}<tr data-key="{{r.key}}" class="{{'closed' if r.status in CLOSED}}">
 <td style="white-space:nowrap">{{duep(r)}}</td>
 <td><a href="/tracker/c/{{r.cid}}"><b>{{r.company}}</b></a><br>{{jp(r.jurisdiction)}}{% if r.wa %} <span class="muted tiny" title="WhatsApp group">💬 {{r.wa}}</span>{% endif %}</td>
-<td>{{r.label}}{% if r.note %}<br><span class="muted">{{r.note}}</span>{% endif %}</td><td>{{r.group}}</td>""" + STATUS_CELLS + r"""<td><form method="post" action="/tracker/alerts" onsubmit="return confirm('Delete ALL alerts for {{r.company|e}}? Its deadlines stop showing here and in Send reminders until you turn them back on.')"><input type="hidden" name="cid" value="{{r.cid}}"><button class="btn small secondary" title="Delete all alerts for this company">🗑 Delete</button></form></td></tr>{% endfor %}</table>
+<td>{{r.label}}{% if r.status=='Order active' %} <span class="pill ok">🛒 Order active</span>{% endif %}{% if r.note %}<br><span class="muted">{{r.note}}</span>{% endif %}</td><td>{{r.group}}</td>""" + STATUS_CELLS + r"""<td><form method="post" action="/tracker/alerts" onsubmit="return confirm('Delete ALL alerts for {{r.company|e}}? Its deadlines stop showing here and in Send reminders until you turn them back on.')"><input type="hidden" name="cid" value="{{r.cid}}"><button class="btn small secondary" title="Delete all alerts for this company">🗑 Delete</button></form></td></tr>{% endfor %}</table>
 {% if not rows %}<p class="muted">Nothing matches – try "All dates" or reset the filters.</p>{% endif %}
 {% if muted %}<h2 style="margin-top:22px">Alerts deleted ({{muted|length}})</h2><p class="muted tiny" style="margin-top:0">These companies' deadlines are hidden from Deadlines and Send reminders.</p>
 <table>{% for c in muted %}<tr><td><a href="/tracker/c/{{c.id}}">{{c.name}}</a></td><td class="muted tiny">deleted {{fmt(c.alerts_off)}}</td>
@@ -1491,6 +1518,7 @@ COMPANIES = r"""{% extends "base" %}{% block body %}""" + STYLE + r"""<div class
 <select name="j"><option value="">All jurisdictions</option>{% for k,v in JURIS.items() %}<option value="{{k}}" {{'selected' if a.j==k}}>{{v}}</option>{% endfor %}</select>
 <select name="shop"><option value="">Any Shopify status</option>{% for x in SHOPIFY_STATES if x %}<option {{'selected' if a.shop==x}}>{{x}}</option>{% endfor %}</select>
 <select name="g"><option value="">All clients / groups</option>{% for g,n in groups %}<option value="{{g}}" {{'selected' if a.g==g}}>{{g}} ({{n}})</option>{% endfor %}</select>
+<select name="o"><option value="">Any order</option><option value="1" {{'selected' if a.o=='1'}}>🛒 Order active</option></select>
 <select name="w"><option value="">All work</option><option value="vatpaye" {{'selected' if a.w=='vatpaye'}}>VAT or PAYE clients</option>
 <option value="vat" {{'selected' if a.w=='vat'}}>VAT clients</option><option value="paye" {{'selected' if a.w=='paye'}}>PAYE clients</option>
 <option value="both" {{'selected' if a.w=='both'}}>VAT and PAYE</option><option value="none" {{'selected' if a.w=='none'}}>No VAT / PAYE</option></select>
@@ -1505,7 +1533,7 @@ COMPANIES = r"""{% extends "base" %}{% block body %}""" + STYLE + r"""<div class
 <form method="post" action="/tracker/refresh"><button class="btn small secondary">↻ Refresh from Companies House</button></form></div>
 <p class="muted">{{rows|length}} companies</p>
 <table><tr><th>Company name</th><th>Company number</th><th>Client / group</th><th>Confirmation statement</th><th>Accounts</th><th>VAT return</th><th>PAYE submission (FPS)</th><th>Status</th><th>WhatsApp / e-mail</th></tr>
-{% for c in rows %}{% if (a.get('sort','due')=='due') and (loop.first or loop.previtem.tier != c.tier) %}<tr><td colspan="9" style="background:#f1f5f9;font-weight:700">{{ ['VAT / PAYE clients','Accounts due (overdue or within 90 days)','Other companies'][c.tier] }}</td></tr>{% endif %}<tr><td><a href="/tracker/c/{{c.id}}"><b>{{c.name}}</b></a>{% if c.etype and c.etype!='Ltd' %}<br><span class="muted tiny">{{c.etype}}</span>{% endif %}{% if c.vatw %} <span class="pill uk">VAT</span>{% endif %}{% if c.payew %} <span class="pill sa">PAYE</span>{% endif %}</td>
+{% for c in rows %}{% if (a.get('sort','due')=='due') and (loop.first or loop.previtem.tier != c.tier) %}<tr><td colspan="9" style="background:#f1f5f9;font-weight:700">{{ ['VAT / PAYE clients','Accounts due (overdue or within 90 days)','Other companies'][c.tier] }}</td></tr>{% endif %}<tr><td><a href="/tracker/c/{{c.id}}"><b>{{c.name}}</b></a>{% if c.etype and c.etype!='Ltd' %}<br><span class="muted tiny">{{c.etype}}</span>{% endif %}{% if c.vatw %} <span class="pill uk">VAT</span>{% endif %}{% if c.payew %} <span class="pill sa">PAYE</span>{% endif %}{% if c.ordered %} <span class="pill ok">🛒 Order active</span>{% endif %}</td>
 <td style="white-space:nowrap">{{c.number or c.state or c.country or '–'}}</td><td>{{c.group or '–'}}</td>
 {% for k in ('CS','ACC','VAT','FPS') %}<td style="white-space:nowrap">{% set r = c.by.get(k) %}{% if r %}{{duep(r)}}{% if k=='ACC' and r.kind!='ACC' %}<br><span class="muted tiny">{{r.label}}</span>{% endif %}{% else %}<span class="muted">–</span>{% endif %}</td>{% endfor %}
 <td>{% if c.jurisdiction=='UK' %}{{(c.ch or {}).status or '–'}}{% else %}{{'Active' if c.active!=False else 'Not active'}}{% endif %}</td>
@@ -1541,6 +1569,8 @@ COMPANY = r"""{% extends "base" %}{% block body %}""" + STYLE + r"""<div class="
 <form method="post" action="/tracker/alerts" style="margin:10px 0">{% if c.alerts_off %}<span class="pill late">Alerts deleted {{fmt(c.alerts_off)}}</span>
 <input type="hidden" name="cid" value="{{c.id}}"><input type="hidden" name="on" value="1"> <button class="btn small">Turn alerts back on</button>
 {% else %}<input type="hidden" name="cid" value="{{c.id}}"><button class="btn small secondary" onclick="return confirm('Delete ALL alerts for {{c.name|e}}?')">🗑 Delete all alerts for this company</button>{% endif %}</form>
+<form method="post" action="/tracker/order" style="margin:6px 0"><input type="hidden" name="cid" value="{{c.id}}">
+<button class="btn small">🛒 Order active – all open deadlines</button> <span class="muted tiny">or use the 🛒 button on a single deadline below</span></form>
 <h2 style="margin-top:22px">Message the client</h2>
 {% if g %}<p class="muted" style="margin-top:0">Draft for everything open in the next 60 days – edit it, then send by WhatsApp or e-mail. Sending marks these deadlines "Waiting on client".
 {% if c.wa_group %}WhatsApp group: <b>{{c.wa_group}}</b>.{% endif %}</p>
