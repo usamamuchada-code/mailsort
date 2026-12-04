@@ -941,6 +941,26 @@ def _roll_forward(d: dict, cid: str, k: str):
     _log(d, f"{kind} {due} marked done – next period set up", cid)
 
 
+@bp.post("/tracker/order")
+def order_active():
+    cid = request.form.get("cid", "")
+    kind = request.form.get("kind", "")
+    with _LOCK:
+        d = load()
+        c = d["companies"].get(cid) or abort(404)
+        n = 0
+        for r in all_rows(d, include_muted=True):
+            if r["cid"] == cid and r["status"] not in CLOSED and r["due"] and (not kind or r["kind"] == kind):
+                st = d["status"].get(r["key"], {"note": ""})
+                st.update(status="Order active", at=_now())
+                d["status"][r["key"]] = st
+                n += 1
+        _log(d, f"Order active set on {n} deadline(s)", cid)
+        save(d)
+    flash(f"{c.get('name')}: {n} deadline(s) set to Order active.")
+    return redirect(request.referrer or f"/tracker/c/{cid}")
+
+
 @bp.post("/tracker/alerts")
 def alerts_toggle():
     cid = request.form.get("cid", "")
@@ -1445,7 +1465,9 @@ function tkCopy(id){ var t=document.getElementById(id).innerText; navigator.clip
   var m=[j.ch.msg,j.shopify.msg].filter(Boolean).join(' · '); if(m) b.textContent=m; if(j.ch.running||j.shopify.running) setTimeout(poll,3000); }); })();
 </script>"""
 
-STATUS_CELLS = r"""<td><select class="st" onchange="tkSave(this)">{% for x in STATUSES %}<option {{'selected' if x==r.status}}>{{x}}</option>{% endfor %}</select></td>
+STATUS_CELLS = r"""<td><select class="st" onchange="tkSave(this)">{% for x in STATUSES %}<option {{'selected' if x==r.status}}>{{x}}</option>{% endfor %}</select>
+{% if r.status != 'Order active' and r.status not in CLOSED %}<button type="button" class="btn small secondary" style="margin-top:4px;white-space:nowrap" title="Set this deadline to Order active"
+onclick="const s=this.parentNode.querySelector('select.st');s.value='Order active';tkSave(s);this.remove();">🛒 Order active</button>{% endif %}</td>
 <td class="note"><input class="nt" type="text" value="{{r.snote}}" placeholder="add a note…" onchange="tkSave(this)"><span class="saved"></span></td>"""
 
 HOME = r"""{% extends "base" %}{% block body %}""" + STYLE + r"""<div class="card tk">""" + NAV.replace("page==", "'due'==") + r"""
@@ -1547,6 +1569,8 @@ COMPANY = r"""{% extends "base" %}{% block body %}""" + STYLE + r"""<div class="
 <form method="post" action="/tracker/alerts" style="margin:10px 0">{% if c.alerts_off %}<span class="pill late">Alerts deleted {{fmt(c.alerts_off)}}</span>
 <input type="hidden" name="cid" value="{{c.id}}"><input type="hidden" name="on" value="1"> <button class="btn small">Turn alerts back on</button>
 {% else %}<input type="hidden" name="cid" value="{{c.id}}"><button class="btn small secondary" onclick="return confirm('Delete ALL alerts for {{c.name|e}}?')">🗑 Delete all alerts for this company</button>{% endif %}</form>
+<form method="post" action="/tracker/order" style="margin:6px 0"><input type="hidden" name="cid" value="{{c.id}}">
+<button class="btn small">🛒 Order active – all open deadlines</button> <span class="muted tiny">or use the 🛒 button on a single deadline below</span></form>
 <h2 style="margin-top:22px">Message the client</h2>
 {% if g %}<p class="muted" style="margin-top:0">Draft for everything open in the next 60 days – edit it, then send by WhatsApp or e-mail. Sending marks these deadlines "Waiting on client".
 {% if c.wa_group %}WhatsApp group: <b>{{c.wa_group}}</b>.{% endif %}</p>
